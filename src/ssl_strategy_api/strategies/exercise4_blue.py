@@ -3,6 +3,7 @@ import math
 from typing import Mapping
 
 from ssl_strategy_api import RobotIntent, TeamConfig, WorldState, VelocitySource
+from ssl_strategy_api.helpers.state_filter import WorldStateFilter
 
 TEAM_NAME = "Gradient Defenders"
 PASSER_ID = 0
@@ -180,9 +181,11 @@ class PasserStrategy:
         self.min_pass_speed = min_pass_speed
         self.max_pass_speed = max_pass_speed
         self.state = ExecState()
+        self.world_state_filter = WorldStateFilter()
 
     def reset(self, seed=None) -> None:
         self.state.reset()
+        self.world_state_filter.reset()
 
     def _compute_pass_speed(
         self, state: WorldState, passer, tx: float, ty: float
@@ -293,6 +296,7 @@ class PasserStrategy:
         return tx, ty, clearance >= 0.50
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        state = self.world_state_filter.update(state)
         pid = config.controlled_robot_ids[0]
         passer = state.robots_blue.get(pid)
         ball = state.ball
@@ -455,6 +459,7 @@ class StrikerStrategy:
         self.steady_steps = 0
         self.distance_reposition = 1.0
         self.aim_y = 0.0
+        self.world_state_filter = WorldStateFilter()
 
     def reset(self, seed=None) -> None:
         self.aim_steps = 0
@@ -463,6 +468,7 @@ class StrikerStrategy:
         self.steady_steps = 0
         self.distance_reposition = 1.0
         self.aim_y = 0.0
+        self.world_state_filter.reset()
 
     def _move_to_point(
         self,
@@ -502,6 +508,7 @@ class StrikerStrategy:
         )
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        state = self.world_state_filter.update(state)
         sid = config.controlled_robot_ids[0]
         striker = state.robots_blue.get(sid)
         b = state.ball

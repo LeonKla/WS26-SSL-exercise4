@@ -4,3 +4,7 @@ __pycache__/
 build/
 dist/
 .venv/
+runs/
+checkpoints/
+logs/
+*.monitor.csv

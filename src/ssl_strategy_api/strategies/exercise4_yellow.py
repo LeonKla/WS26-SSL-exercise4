@@ -4,7 +4,7 @@ from typing import Mapping
 
 from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
 from ssl_strategy_api import RobotIntent, TeamColor, TeamConfig, WorldState
-#from ssl_strategy_api import GoalkeeperStrategy
+from ssl_strategy_api.helpers.state_filter import WorldStateFilter
 
 import math
 import numpy as np
@@ -269,13 +269,16 @@ class InterceptorStrategy:
     """Control yellow robot 1 and intercept the pass."""
 
     def __init__(self):
+        self.world_state_filter = WorldStateFilter()
         self.reset()
 
     def reset(self, seed=None) -> None:
         # counts how many frames in a row the ball has been rolling towards the striker side
         self.ball_moving_frames = 0
+        self.world_state_filter.reset()
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        state = self.world_state_filter.update(state)
         if not config.controlled_robot_ids:
             return {}
 
@@ -562,10 +565,16 @@ def _shot_intercept_target(
 class GoalkeeperStrategy: 
     """ Dynamic cone-bisector, striker-reading, backpedaling, and zone-safe goalkeeper. """
 
+    def __init__(self):
+        self.world_state_filter = WorldStateFilter()
+        self.reset()
+
     def reset(self, seed=None) -> None:
+        self.world_state_filter.reset()
         pass
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        state = self.world_state_filter.update(state)
         if not config.controlled_robot_ids:
             return {}
 
