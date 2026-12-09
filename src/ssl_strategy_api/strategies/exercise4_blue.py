@@ -2,7 +2,7 @@ from dataclasses import dataclass
 import math
 from typing import Mapping
 
-from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
+from ssl_strategy_api import RobotIntent, TeamConfig, WorldState, VelocitySource
 
 TEAM_NAME = "Gradient Defenders"
 PASSER_ID = 0
@@ -505,7 +505,7 @@ class StrikerStrategy:
         sid = config.controlled_robot_ids[0]
         striker = state.robots_blue.get(sid)
         b = state.ball
-        if striker is None or b is None:
+        if striker is None or b is None or b.velocity_source == VelocitySource.UNAVAILABLE:
             self.reset()
             return {sid: RobotIntent()}
 
@@ -587,6 +587,9 @@ class StrikerStrategy:
 
         if self.phase == "CARRY":
             goalie = state.robots_yellow.get(0)
+
+            if goalie is None:
+                return {sid: RobotIntent()}
             dx_reposition = 3 - striker.x_m
             dy_reposition = 0 - striker.y_m
             dx_goal = goal_x - striker.x_m
