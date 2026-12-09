@@ -83,6 +83,20 @@ def seg_dist(
     t = clamp(((px - ax) * abx + (py - ay) * aby) / ab_sq, 0.0, 1.0)
     return math.hypot(px - (ax + t * abx), py - (ay + t * aby))
 
+def check_has_ball(robot, ball, max_dist=0.16, max_angle_rad=0.45) -> bool:
+    """Alternative to robot.infrared. NOT noise-resistant."""
+    if robot is None or ball is None:
+        return False
+
+    dx = ball.x_m - robot.x_m
+    dy = ball.y_m - robot.y_m
+    dist = math.hypot(dx, dy)
+    if dist > max_dist:
+        return False
+
+    angle_to_ball = math.atan2(dy, dx)
+    angle_err = abs(wrap_angle(angle_to_ball - robot.heading_rad))
+    return angle_err <= max_angle_rad
 
 def guard_area(
     x: float,
@@ -297,7 +311,7 @@ class PasserStrategy:
                 self.state.reset()
         self.state.prev_ball = (ball.x_m, ball.y_m)
 
-        has_ball = bool(passer.infrared)
+        has_ball = check_has_ball(passer, ball)
         ball_dist = math.hypot(ball.x_m - passer.x_m, ball.y_m - passer.y_m)
 
         if self.state.phase == "PASS" and not has_ball and ball_dist > 0.30:
@@ -499,7 +513,7 @@ class StrikerStrategy:
         ball_speed = math.hypot(b.vx_mps, b.vy_mps)
         reach = BALL_REACH_BEHIND_LINE
         ball_in_striker_area = (x0 - reach <= b.x_m <= x1 + reach) and (y0 - reach <= b.y_m <= y1 + reach)
-        has_ball = bool(striker.infrared)
+        has_ball = bool(check_has_ball(striker, b))
         pass_shot_incoming = (ball_speed > 0.70) and (b.vx_mps > 0.35) and (b.x_m >= -1.6)
         if pass_shot_incoming or has_ball:
             self.pass_attempted = True
@@ -508,7 +522,7 @@ class StrikerStrategy:
             # forever. Slow ball back at the passer = the next pass is being prepared.
             self.pass_attempted = False
 
-        if striker.infrared:
+        if check_has_ball(striker, b):
             self.phase = "CARRY"
             if self.distance_reposition < 0.4 and self.phase == "CARRY":
                 self.phase = "TURNING"
@@ -556,7 +570,7 @@ class StrikerStrategy:
             angular_velocity_rad_s = max(-3, min(3, 4 * angle_error)),
             dribbler = distance < 0.3)
 
-            if striker.infrared:
+            if check_has_ball(striker, b):
                 self.phase = "SHOOT_BALL"
             return {sid: intent}
 
