@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ssl_strategy_api.helpers.exercise4_rules import (
     GOALKEEPER_START,
-    PASSER_AREA,
+    Layout,
     ROBOT_RADIUS_M,
     STRIKER_AREA,
     inside_area,
@@ -23,8 +23,10 @@ from ssl_strategy_api.tests.harness import (
     wrap_pi,
 )
 
-PASSER_X_RANGE = (-3.32, -1.75)
-PASSER_Y_RANGE = (-2.55, 2.55)
+PASSER_X_RANGE = (-3.20, -1.80)
+PASSER_Y_RANGE = (-2.45, 2.45)
+# Inner ball margin for free/dummy so the ball never spawns 2 cm from the outer wall
+PASSER_BALL_SPAWN_AREA = (-3.30, -1.65, -2.70, 2.70)
 RECEIVER_X_RANGE = (1.85, 3.05)
 RECEIVER_Y_RANGE = (-2.35, 2.35)
 
@@ -114,10 +116,10 @@ def _sample_passer_and_ball(
         py = rng.uniform(*PASSER_Y_RANGE)
         if any(math.hypot(px - ox, py - oy) <= 2.2 * ROBOT_RADIUS_M for ox, oy in others):
             continue
-        ball = sample_ball_near_passer(rng, (px, py), [(px, py)] + others, inside=PASSER_AREA)
+        ball = sample_ball_near_passer(rng, (px, py), [(px, py)] + others, inside=PASSER_BALL_SPAWN_AREA)
         if ball is not None:
-            heading_deg = rng.uniform(-180.0, 180.0)
-            return (px, py), heading_deg, ball
+            # Match official Exercise 3 & 4 start heading (0.0 deg facing +x)
+            return (px, py), Layout.PASSER_HEADING, ball
     raise RuntimeError("Could not sample valid Passer + ball layout")
 
 
@@ -129,6 +131,8 @@ def _passer_on_step(state: WorldState, elapsed: float, ref_reason: Optional[str]
 
     if ref_reason in ("interception", "out_of_bounds", "own_goal"):
         return False, ref_reason
+    if ref_reason == "stationary":
+        return False, "ball_stuck_outside_zone"
     if ref_reason == "goal":
         meta["sub_metric"] = 1
         return (True, "goal") if clean else (False, "blue_foul_or_ooa")
@@ -147,6 +151,16 @@ def _passer_on_step(state: WorldState, elapsed: float, ref_reason: Optional[str]
         # Give receiver up to 0.55s to touch the ball for sub_metric=1; still inside zone = completed pass
         if elapsed - meta["entered_zone_at"] >= 0.55:
             return (True, "entered_striker_area") if clean else (False, "blue_foul_or_ooa")
+    elif ball.vx_mps is not None and -1.38 < ball.x_m < 1.50:
+        # Ball stopped dead in midfield out of Passer's reach (and no Interceptor picked it up)
+        if math.hypot(ball.vx_mps, ball.vy_mps) < 0.06:
+            mid_still = meta.get("mid_still_since")
+            if mid_still is None:
+                meta["mid_still_since"] = elapsed
+            elif elapsed - mid_still >= 1.20:
+                return False, "pass_short_stopped"
+        else:
+            meta["mid_still_since"] = None
 
     return None
 
