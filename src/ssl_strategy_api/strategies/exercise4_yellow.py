@@ -1,348 +1,163 @@
-"""Yellow team strategies for Exercise 3: the goalkeeper and the interceptor."""
-
-from typing import Mapping
-
-from ssl_strategy_api import RobotIntent, TeamConfig, WorldState
-from ssl_strategy_api import RobotIntent, TeamColor, TeamConfig, WorldState
-from ssl_strategy_api.helpers.state_filter import WorldStateFilter
+"""Yellow team strategies for Exercise 4: the interceptor and the goalkeeper."""
 
 import math
+from typing import Mapping
+
 import numpy as np
+
+from ssl_strategy_api import RobotIntent, TeamColor, TeamConfig, WorldState
+from ssl_strategy_api.helpers.state_filter import WorldStateFilter
+from ssl_strategy_api.strategies.interceptor_tools import (
+    AREA_MAX_X, AREA_MAX_Y, AREA_MIN_Y, MAX_SPEED, TARGET_MARGIN,
+    avoid_crashes, clamp_to_area, keep_inside_area, turn_towards, velocity_towards,
+)
 
 # Put your team name here. It is shown at the top of the evaluation window.
 TEAM_NAME = "Gradient Defenders"
 
-# --- Interceptor zone and field (centre coordinates, metres) ---
-INTERCEPTOR_ZONE_MIN_X = -1.5
-INTERCEPTOR_ZONE_MAX_X = 1.5
-FIELD_HALF_WIDTH = 3.0
-ZONE_SAFETY_MARGIN = 0.2          # keep the robot centre this far inside the zone border
+# =====================================================================
+# Interceptor (Yellow 1)
+# =====================================================================
 
-# Vertical line (parallel to the y-axis) close to the striker where we block passes
-BLOCKING_LINE_X = INTERCEPTOR_ZONE_MAX_X - ZONE_SAFETY_MARGIN
+# --- Ball state ---
+BALL_MOVING_MIN_SPEED = 0.5       # m/s, faster than this the ball counts as rolling
+BALL_MOVING_CONFIRM_FRAMES = 3    # frames in a row before we trust that a pass is rolling
+SLOW_BALL_MAX_SPEED = 1.5         # m/s, slower balls can be collected directly
+MIN_DIRECTION_X = 0.1             # x-part of the unit ball direction; smaller = not towards the striker
 
-# --- Motion control ---
-POSITION_GAIN = 3.0               # P-controller gain: commanded speed per metre of position error
-MAX_SPEED = 2.0                   # m/s, the upper limit allowed by MotionLimits
-POSITION_TOLERANCE = 0.02         # m, closer than this counts as "arrived"
-
-# --- Ball state detection ---
-BALL_MOVING_MIN_SPEED = 0.5       # m/s, above this the ball counts as moving
-BALL_MOVING_CONFIRM_FRAMES = 3    # frames above the threshold before we trust the ball velocity
-MIN_DIRECTION_X = 0.1             # x-part of a unit direction; below this the path is almost parallel to the y-axis
-
-# --- Interception point search ---
+# --- Cutting a rolling pass ---
 TRAJECTORY_SAMPLE_DISTANCE = 0.05 # m between two sampled points on the ball path
 ROBOT_REACTION_TIME = 0.2         # s, extra time the robot needs to accelerate and settle
-USE_PASSER_HEADING = False
-SLOW_BALL_MAX_SPEED = 1.5
-USE_PASSER_HEADING = False                 # read the kick direction from the passer's heading
-WAIT_IN_MIDDLE_OF_PASSING_LANES = True     # False = old behaviour: wait on the ball-striker line
-KICK_READY_MAX_DISTANCE = 0.15            # m, ball centre this close to the passer centre = at the kicker
-KICK_READY_MAX_ANGLE = math.radians(20)   # ball must lie within this angle in front of the passer
-LINE_REACH = 0.12      # m, a slow ball this far behind our zone line can still be won from inside
-LINE_MARGIN = 0.07     # m, closest distance of the robot centre to the zone line while grabbing
 
-# little helpers:
-def clamp_to_interceptor_zone(target_x, target_y):
-    """Keep a target point inside the interceptor zone, with a safety margin to the border."""
-    clamped_x = float(np.clip(target_x,
-                              INTERCEPTOR_ZONE_MIN_X + ZONE_SAFETY_MARGIN,
-                              INTERCEPTOR_ZONE_MAX_X - ZONE_SAFETY_MARGIN))
-    clamped_y = float(np.clip(target_y,
-                              -FIELD_HALF_WIDTH + ZONE_SAFETY_MARGIN,
-                              FIELD_HALF_WIDTH - ZONE_SAFETY_MARGIN))
-    return clamped_x, clamped_y
+# --- Guarding the striker ---
+GUARD_DISTANCE = 0.4              # m between the striker centre and our centre (0.18 = touching)
+STRIKER_LOOKAHEAD = 0.0           # s, guard where the striker will be; raise to ~0.3 once robot velocities are filtered
 
-def ray_crossing_y(origin_x, origin_y, direction_x, direction_y, line_x):
-    """Return the y-value where the ray  origin + s * direction  (s >= 0) crosses x = line_x.
 
-    Returns None if the ray points away from the striker side, runs almost parallel
-    to the line, or the line lies behind the origin.
-    """
-    direction_length = math.hypot(direction_x, direction_y)
-    if direction_length == 0:
-        return None
-    unit_direction_x = direction_x / direction_length
-    unit_direction_y = direction_y / direction_length
-    if unit_direction_x < MIN_DIRECTION_X:
-        return None   # pointing backwards or almost straight up/down
+def we_reach_ball_first(ball, robot, blue_robots):
+    """True if we are closer to the ball than every blue robot, so we do not fight the passer for it."""
+    our_distance = math.hypot(ball.x_m - robot.x_m, ball.y_m - robot.y_m)
+    return all(our_distance < math.hypot(ball.x_m - blue.x_m, ball.y_m - blue.y_m)
+               for blue in blue_robots)
 
-    distance_along_ray = (line_x - origin_x) / unit_direction_x
-    if distance_along_ray < 0:
-        return None   # the line is behind the origin
-    return origin_y + distance_along_ray * unit_direction_y
 
-def passer_ready_to_kick(passer, ball):
-    """True if the ball sits at the passer's kicker, so its heading shows the kick direction."""
-    if passer.infrared is not None:
-        return passer.infrared
-    # fallback without the sensor: ball close to the passer and in front of it
-    distance_passer_to_ball = math.hypot(ball.x_m - passer.x_m, ball.y_m - passer.y_m)
-    angle_passer_to_ball = math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m)
-    heading_error = (angle_passer_to_ball - passer.heading_rad + math.pi) % (2 * math.pi) - math.pi
-    return distance_passer_to_ball < KICK_READY_MAX_DISTANCE and abs(heading_error) < KICK_READY_MAX_ANGLE
+def target_on_ball_trajectory(ball, robot, end_x):
+    """Ball rolls towards the striker side: the point on its path that we reach before the ball.
 
-# the different phases:
-def target_on_passer_heading(passer, ball):
-    """Ball still at the passer: block the line the passer is facing, i.e. where it would kick."""
-    if passer.heading_rad is None:
-        return None
-    if not passer_ready_to_kick(passer, ball):
-        return None   # the ball is not at the kicker, so the heading does not show the kick direction
-
-    crossing_y = ray_crossing_y(passer.x_m, passer.y_m,
-                                math.cos(passer.heading_rad), math.sin(passer.heading_rad),
-                                BLOCKING_LINE_X)
-    if crossing_y is None:
-        return None
-    return clamp_to_interceptor_zone(BLOCKING_LINE_X, crossing_y)
-
-def target_on_ball_striker_line(ball, striker):
-    """Block the straight line from the ball to the striker (your second test)."""
-    crossing_y = ray_crossing_y(ball.x_m, ball.y_m,
-                                striker.x_m - ball.x_m, striker.y_m - ball.y_m,
-                                BLOCKING_LINE_X)
-    if crossing_y is None:
-        return None
-    return clamp_to_interceptor_zone(BLOCKING_LINE_X, crossing_y)
-
-def target_in_middle_of_passing_lanes(ball, striker):
-    """Wait halfway between the two most extreme passing lanes.
-
-    The passer can play to any y on the striker's x-line. The top and bottom lanes
-    cross our blocking line at two points, and we wait in the middle between them.
-    """
-    extreme_receiving_y = FIELD_HALF_WIDTH - ZONE_SAFETY_MARGIN
-    crossing_of_top_lane = ray_crossing_y(ball.x_m, ball.y_m,
-                                          striker.x_m - ball.x_m, extreme_receiving_y - ball.y_m,
-                                          BLOCKING_LINE_X)
-    crossing_of_bottom_lane = ray_crossing_y(ball.x_m, ball.y_m,
-                                             striker.x_m - ball.x_m, -extreme_receiving_y - ball.y_m,
-                                             BLOCKING_LINE_X)
-    if crossing_of_top_lane is None or crossing_of_bottom_lane is None:
-        return target_on_ball_striker_line(ball, striker)   # fallback: old behaviour
-    middle_y = 0.5 * (crossing_of_top_lane + crossing_of_bottom_lane)
-    return clamp_to_interceptor_zone(BLOCKING_LINE_X, middle_y)
-
-DIRECT_LANE_WEIGHT = 0.75   # share of the direct lane ball -> striker (rest: middle of all lanes)
-HEADING_WEIGHT = 0.5        # share of the passer heading while the passer holds the ball
-
-def target_while_waiting(ball, passer, striker):
-    """Wait mostly on the direct lane ball -> striker, pulled a bit towards the middle of all lanes.
-
-    While the passer holds the ball and turns slowly, its heading shows where the pass will go,
-    so we also pull the target towards the point where the heading ray crosses our line.
-    """
-    direct_lane_target = target_on_ball_striker_line(ball, striker)
-    middle_target = target_in_middle_of_passing_lanes(ball, striker)
-    if direct_lane_target is None:
-        return middle_target
-    if middle_target is None:
-        middle_target = direct_lane_target
-    wait_y = DIRECT_LANE_WEIGHT * direct_lane_target[1] + (1.0 - DIRECT_LANE_WEIGHT) * middle_target[1]
-
-    if passer is not None and passer.heading_rad is not None and passer_ready_to_kick(passer, ball):
-        heading_crossing_y = ray_crossing_y(passer.x_m, passer.y_m,
-                                            math.cos(passer.heading_rad), math.sin(passer.heading_rad),
-                                            BLOCKING_LINE_X)
-        passer_turns_slowly = abs(passer.angular_velocity_rad_s or 0.0) < 1.0
-        if heading_crossing_y is not None and passer_turns_slowly:
-            wait_y = HEADING_WEIGHT * heading_crossing_y + (1.0 - HEADING_WEIGHT) * wait_y
-    return clamp_to_interceptor_zone(BLOCKING_LINE_X, wait_y)
-
-def target_on_ball_trajectory(ball, robot):
-    """Ball is rolling: find the point on its path that the robot reaches before the ball.
-
-    Among all reachable points we take the one closest to the striker, because the ball
-    is slowest there and we have the most time. If no point is reachable we take the one
-    where we arrive least late.
+    Among the reachable points we take the one closest to end_x (the ball is slowest there).
+    If no point is reachable we take the one where we arrive least late.
     """
     ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
-    unit_direction_x = ball.vx_mps / ball_speed
-    unit_direction_y = ball.vy_mps / ball_speed
-    if unit_direction_x < MIN_DIRECTION_X:
-        return None
-
-    # distance along the ball path until the ball reaches the blocking line
-    distance_to_blocking_line = (BLOCKING_LINE_X - ball.x_m) / unit_direction_x
-    if distance_to_blocking_line <= 0:
-        return None   # the ball has already passed the blocking line
+    direction_x = ball.vx_mps / ball_speed
+    direction_y = ball.vy_mps / ball_speed
+    if direction_x < MIN_DIRECTION_X:
+        return None   # the ball does not roll towards the striker side
+    path_length = (end_x - ball.x_m) / direction_x
+    if path_length <= 0:
+        return None   # the ball has already passed end_x
 
     furthest_reachable_point = None
-    least_late_point = None
-    least_lateness = math.inf
-
-    for distance_along_path in np.arange(0.0, distance_to_blocking_line, TRAJECTORY_SAMPLE_DISTANCE):
-        point_x = ball.x_m + distance_along_path * unit_direction_x
-        point_y = ball.y_m + distance_along_path * unit_direction_y
-
-        if point_x < INTERCEPTOR_ZONE_MIN_X + ZONE_SAFETY_MARGIN:
-            continue   # this part of the path is not inside our zone yet
-        if abs(point_y) > FIELD_HALF_WIDTH - ZONE_SAFETY_MARGIN:
-            break      # the ball leaves the field here, later points are out as well
-
-        # constant ball speed is assumed: friction makes the real ball slower,
-        # so the real ball_time is longer and this estimate is on the safe side
+    least_late_point, least_lateness = None, math.inf
+    for distance_along_path in np.arange(0.0, path_length, TRAJECTORY_SAMPLE_DISTANCE):
+        point_x = ball.x_m + distance_along_path * direction_x
+        point_y = ball.y_m + distance_along_path * direction_y
+        if not AREA_MIN_Y + TARGET_MARGIN < point_y < AREA_MAX_Y - TARGET_MARGIN:
+            break   # the ball leaves our area here, later points as well
+        # constant ball speed assumed: friction makes the real ball slower, so this is on the safe side
         ball_time = distance_along_path / ball_speed
-        distance_robot_to_point = math.hypot(point_x - robot.x_m, point_y - robot.y_m)
-        robot_time = distance_robot_to_point / MAX_SPEED + ROBOT_REACTION_TIME
-        lateness = robot_time - ball_time   # negative = robot is there first
-
+        robot_time = math.hypot(point_x - robot.x_m, point_y - robot.y_m) / MAX_SPEED + ROBOT_REACTION_TIME
+        lateness = robot_time - ball_time   # negative = we are there first
         if lateness <= 0:
             furthest_reachable_point = (point_x, point_y)   # overwritten on purpose: keeps the furthest one
         if lateness < least_lateness:
-            least_lateness = lateness
-            least_late_point = (point_x, point_y)
+            least_late_point, least_lateness = (point_x, point_y), lateness
 
     chosen_point = furthest_reachable_point or least_late_point
-    if chosen_point is None:
-        return None
-    return clamp_to_interceptor_zone(*chosen_point)
+    return clamp_to_area(*chosen_point) if chosen_point is not None else None
 
-# moving the robot
-def velocity_towards(robot, target_x, target_y):
-    """P-controller in 2D: speed grows with the distance, capped at MAX_SPEED.
 
-    The cap is applied to the length of the velocity vector, not to each axis,
-    so the robot drives in a straight line towards the target.
+def guard_target(ball, striker):
+    """Stand on the line from the striker to the ball, GUARD_DISTANCE in front of the striker.
+
+    With STRIKER_LOOKAHEAD > 0 we guard the striker's future position, so a pass into its run is covered.
     """
-    error_x = target_x - robot.x_m
-    error_y = target_y - robot.y_m
-    distance_to_target = math.hypot(error_x, error_y)
-    if distance_to_target < POSITION_TOLERANCE:
-        return 0.0, 0.0
-    speed = min(POSITION_GAIN * distance_to_target, MAX_SPEED)
-    return speed * error_x / distance_to_target, speed * error_y / distance_to_target
+    striker_x = striker.x_m + (striker.vx_mps or 0.0) * STRIKER_LOOKAHEAD
+    striker_y = striker.y_m + (striker.vy_mps or 0.0) * STRIKER_LOOKAHEAD
+    to_ball_x = ball.x_m - striker_x
+    to_ball_y = ball.y_m - striker_y
+    distance_to_ball = math.hypot(to_ball_x, to_ball_y)
+    if distance_to_ball < 1e-6:
+        return clamp_to_area(striker_x, striker_y)
+    # never stand behind the ball: at most half the way from the striker to the ball
+    guard_distance = min(GUARD_DISTANCE, 0.5 * distance_to_ball)
+    return clamp_to_area(striker_x + guard_distance * to_ball_x / distance_to_ball,
+                         striker_y + guard_distance * to_ball_y / distance_to_ball)
 
-AREA_BRAKE_MARGIN = 0.06          # m, the robot centre may get this close to the zone border
-AREA_BRAKE_DECELERATION = 2.5     # m/s^2, braking we can rely on (the simulated robot reaches about 3)
-
-def limit_axis_velocity(position, measured_velocity, commanded_velocity, low, high):
-    """Cap the velocity on one axis so that the robot can always stop before low / high."""
-    room_to_high = high - position
-    room_to_low = position - low
-    if room_to_high <= 0.0:
-        return min(commanded_velocity, -0.5)      # already past the soft border: push back inside
-    if room_to_low <= 0.0:
-        return max(commanded_velocity, 0.5)
-    # braking distance v^2 / (2a) must fit into the remaining room
-    max_speed_to_high = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_high)
-    max_speed_to_low = math.sqrt(2.0 * AREA_BRAKE_DECELERATION * room_to_low)
-    commanded_velocity = min(max(commanded_velocity, -max_speed_to_low), max_speed_to_high)
-    # the robot already moves faster than it can brake (e.g. it slides sideways while turning): brake hard
-    if measured_velocity is not None and measured_velocity > max_speed_to_high:
-        commanded_velocity = -MAX_SPEED
-    if measured_velocity is not None and measured_velocity < -max_speed_to_low:
-        commanded_velocity = MAX_SPEED
-    return commanded_velocity
-
-def keep_inside_zone(robot, velocity_x, velocity_y):
-    """Applied to every move command: the robot can always brake before it leaves its zone."""
-    velocity_x = limit_axis_velocity(robot.x_m, robot.vx_mps, velocity_x,
-                                     INTERCEPTOR_ZONE_MIN_X + AREA_BRAKE_MARGIN,
-                                     INTERCEPTOR_ZONE_MAX_X - AREA_BRAKE_MARGIN)
-    velocity_y = limit_axis_velocity(robot.y_m, robot.vy_mps, velocity_y,
-                                     -FIELD_HALF_WIDTH + AREA_BRAKE_MARGIN,
-                                     FIELD_HALF_WIDTH - AREA_BRAKE_MARGIN)
-    return velocity_x, velocity_y
-
-# turning the robot
-def rad_towards(robot, ball):
-    """ helping function to calculate the heading direction for the interceptor """
-    TOLERANCE = math.radians(3)
-    K_P = 4.0 # parameter to set how much an error angle should be corrected
-    MAX_W = 3.0 
-    dx = ball.x_m - robot.x_m
-    dy = ball.y_m - robot.y_m
-    target_angle = math.atan2(dy, dx)
-    err = target_angle - robot.heading_rad
-    err_wrapped_to_pi = (err + math.pi) % (2 * math.pi) - math.pi
-
-    if abs(err_wrapped_to_pi) < TOLERANCE: 
-        return 0.0
-    else:
-        return max(-MAX_W, min(MAX_W, K_P * err_wrapped_to_pi))
-    
 
 class InterceptorStrategy:
-    """Control yellow robot 1 and intercept the pass."""
+    """Control yellow robot 1: collect free balls, cut rolling passes, otherwise guard the striker."""
 
     def __init__(self):
         self.world_state_filter = WorldStateFilter()
         self.reset()
 
     def reset(self, seed=None) -> None:
-        # counts how many frames in a row the ball has been rolling towards the striker side
-        self.ball_moving_frames = 0
         self.world_state_filter.reset()
+        self.ball_moving_frames = 0   # frames in a row in which the ball rolled towards the striker side
+        self.last_target = None       # kept for frames without ball information
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
         if not config.controlled_robot_ids:
             return {}
-
         robot_id = config.controlled_robot_ids[0]
         robot = state.robots_yellow.get(robot_id)
         if robot is None:
-            return {}
+            return {}   # we are missing from this frame
 
         ball = state.ball
         if ball is None or ball.vx_mps is None:
-            return {robot_id: RobotIntent()}   # no ball information: stand still
+            # no ball information in this frame: keep driving to the last target
+            if self.last_target is None:
+                return {robot_id: RobotIntent()}
+            target = self.last_target
+            look_at = target
+        else:
+            target = self.choose_target(ball, robot, state.robots_blue)
+            look_at = (ball.x_m, ball.y_m)
+        self.last_target = target
 
-        ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
-        self.update_ball_moving_frames(ball)
-        # The interception rule only checks the distance robot centre <-> ball centre (< 0.15 m),
-        # so a slow ball lying just behind our zone line can still be won from inside the zone.
-        ball_reachable = INTERCEPTOR_ZONE_MIN_X - LINE_REACH < ball.x_m < INTERCEPTOR_ZONE_MAX_X + LINE_REACH
-        if ball_speed < SLOW_BALL_MAX_SPEED and ball_reachable: # drive towards ball when slowed down
-            ball_x = float(np.clip(ball.x_m, INTERCEPTOR_ZONE_MIN_X + LINE_MARGIN, INTERCEPTOR_ZONE_MAX_X - LINE_MARGIN))
-            ball_y = float(np.clip(ball.y_m, -FIELD_HALF_WIDTH + LINE_MARGIN, FIELD_HALF_WIDTH - LINE_MARGIN))
-            vx, vy = velocity_towards(robot, ball_x, ball_y)
-            vx, vy = keep_inside_zone(robot, vx, vy)
-            angular_velocity = rad_towards(robot, ball)
-            return {robot_id: RobotIntent(
-                vx_mps = vx,
-                vy_mps = vy,
-                angular_velocity_rad_s=angular_velocity,
-                dribbler = True
-            )}
-
-        passer = state.robots_blue.get(0)
-        striker = state.robots_blue.get(1)
-
-        target = self.choose_target(ball, robot, passer, striker)
-        if target is None:
-            # fallback, e.g. the ball has already passed us: follow the ball's y inside the zone
-            target = clamp_to_interceptor_zone(robot.x_m, ball.y_m)
-
+        other_robots = list(state.robots_blue.values()) + [
+            other for other_id, other in state.robots_yellow.items() if other_id != robot_id]
         velocity_x, velocity_y = velocity_towards(robot, *target)
-        velocity_x, velocity_y = keep_inside_zone(robot, velocity_x, velocity_y)
-        angular_velocity = rad_towards(robot, ball)
-        return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y, angular_velocity_rad_s=angular_velocity, dribbler=True)}
+        velocity_x, velocity_y = avoid_crashes(robot, velocity_x, velocity_y, other_robots)
+        velocity_x, velocity_y = keep_inside_area(robot, velocity_x, velocity_y)   # always last
+        turn_speed = turn_towards(robot, *look_at)
+        return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y,
+                                      angular_velocity_rad_s=turn_speed, dribbler=True)}
 
-    def update_ball_moving_frames(self, ball):
-        """Count consecutive frames in which the ball rolls towards the striker side."""
+    def choose_target(self, ball, robot, blue_robots):
+        """Pick the target point. The first phase that applies wins."""
         ball_speed = math.hypot(ball.vx_mps, ball.vy_mps)
         rolling_towards_striker = ball_speed > BALL_MOVING_MIN_SPEED and ball.vx_mps > 0
-        if rolling_towards_striker:
-            self.ball_moving_frames += 1
-        else:
-            self.ball_moving_frames = 0
+        self.ball_moving_frames = self.ball_moving_frames + 1 if rolling_towards_striker else 0
+        striker = blue_robots.get(1)
 
-    def choose_target(self, ball, robot, passer, striker):
-        """Pick the target point. The first phase that gives a valid target wins."""
-        # Phase 2: the ball is clearly rolling -> its measured velocity is the best information
+        # Phase 1, collect: a slow ball that we reach before every blue robot
+        if ball_speed < SLOW_BALL_MAX_SPEED and we_reach_ball_first(ball, robot, blue_robots.values()):
+            return clamp_to_area(ball.x_m, ball.y_m)
+
+        # Phase 2, cut the pass: the ball clearly rolls towards the striker side
         if self.ball_moving_frames >= BALL_MOVING_CONFIRM_FRAMES:
-            target = target_on_ball_trajectory(ball, robot)
+            end_x = striker.x_m - GUARD_DISTANCE if striker is not None else AREA_MAX_X - TARGET_MARGIN
+            target = target_on_ball_trajectory(ball, robot, end_x)
             if target is not None:
                 return target
-        
-        if striker is not None:
-            return target_while_waiting(ball, passer, striker)
 
-        return None
+        # Phase 3, guard: stand between the ball and the striker
+        if striker is not None:
+            return guard_target(ball, striker)
+        return clamp_to_area(robot.x_m, ball.y_m)   # no striker seen: follow the ball sideways
 
 # =====================================================================
 # Dynamic Angle-Narrowing & Striker-Reading Goalkeeper (Yellow 0)
