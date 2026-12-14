@@ -5,7 +5,7 @@ import numpy as np
 from ssl_strategy_api import VelocitySource
 from ssl_strategy_api.models import WorldState, RobotState, BallState
 
-FPS = 60.0          # assumed frame rate; used to convert velocity from m/frame to m/s
+FPS = 40.0          # frame rate; used to convert velocity from m/frame to m/s
 JUMP_DIST = 0.7     # m, a bigger jump = ball respawn, so drop the history
 
 class WorldStateFilter:
