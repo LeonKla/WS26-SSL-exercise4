@@ -104,7 +104,7 @@ class WorldStateFilter:
     def _update_team_robots(self, team:str, robots: dict[int, RobotState] | None ) -> dict[int, RobotState]:
         updated: dict[int, RobotState] = {}
         for robot_id, robot in robots.items():
-            print(robots)
+            #print(robots)
             key = (team, robot_id)
             pts = self._points_robot.setdefault(key, [])
 
