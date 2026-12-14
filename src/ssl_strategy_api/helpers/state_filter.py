@@ -8,6 +8,17 @@ from ssl_strategy_api.models import WorldState, RobotState, BallState
 FPS = 40.0          # frame rate; used to convert velocity from m/frame to m/s
 JUMP_DIST = 0.7     # m, a bigger jump = ball respawn, so drop the history
 
+def _wrap_angle(angle_rad: float) -> float:
+    return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+
+def _unwrap_headings(headings: list[float]) -> np.ndarray:
+    unwrapped = [headings[0]]
+    for h in headings[1:]:
+        delta = _wrap_angle(h - unwrapped[-1])
+        unwrapped.append(unwrapped[-1] + delta)
+    return np.array(unwrapped, dtype=float)
+
 class WorldStateFilter:
     """Smooths the ball with a line fit over recent frames and bridges short dropouts."""
 
@@ -21,6 +32,10 @@ class WorldStateFilter:
         self._last_ball = None  
         self._last_raw_state: WorldState | None = None
         self._last_filtered_state: WorldState | None = None                           # template for frames without a ball
+        
+        self._points_robot: dict[tuple[str, int], list[tuple[int, float, float]]] = {}
+        self._last_robot: dict[tuple[str, int], RobotState] = {}
+        self._last_robot_frame: dict[tuple[str, int], int] = {}
 
     def update_ball(self, raw_world_state: WorldState) -> WorldState:
 
@@ -86,13 +101,90 @@ class WorldStateFilter:
         #print(filtered.ball)
         return filtered
 
+    def _update_team_robots(self, team:str, robots: dict[int, RobotState] | None ) -> dict[int, RobotState]:
+        updated: dict[int, RobotState] = {}
+        for robot_id, robot in robots.items():
+            print(robots)
+            key = (team, robot_id)
+            pts = self._points_robot.setdefault(key, [])
 
+            # If the robot jumped a lot since the last sighting, drop its history
+            if pts and math.hypot(robot.x_m - pts[-1][1], robot.y_m - pts[-1][2]) > JUMP_DIST:
+                pts.clear()
+
+            # Compute estimates from existing history first
+            vx, vy = 0.0, 0.0
+            omega = None
+            x_est, y_est, h_est = None, None, None
+            t = np.array([], dtype=float)
+            if len(pts) >= 2:
+                f, x, y, hr = np.array(pts, dtype=float).T
+                t = f - self._frame  # 0 = now, negative = past
+                if np.ptp(t) > 0:
+                    vx, x_fit = np.polyfit(t, x, 1)  # slope = m/frame, intercept = position now
+                    vy, y_fit = np.polyfit(t, y, 1)
+                    h_unwrapped = _unwrap_headings(hr.tolist())
+                    omega, h_fit = np.polyfit(t, h_unwrapped, 1)
+                    x_est, y_est, h_est = float(x_fit), float(y_fit), _wrap_angle(float(h_fit))
+                else:
+                    x_est, y_est, h_est = float(x[-1]), float(y[-1]), float(hr[-1])
+            elif len(pts) == 1:
+                f, x, y, hr = np.array(pts, dtype=float).T
+                t = f - self._frame
+                x_est, y_est, h_est = float(x[0]), float(y[0]), float(hr[0])
+            else:
+                x_est, y_est, h_est = 0.0, 0.0, 0.0
+
+            # Use real value when available; only fall back to estimation when None
+            x_val = float(robot.x_m) if robot.x_m is not None else x_est
+            y_val = float(robot.y_m) if robot.y_m is not None else y_est
+            h_val = float(robot.heading_rad) if robot.heading_rad is not None else h_est
+
+            changes: dict[str, object] = {}
+            if robot.x_m is None and x_val is not None:
+                changes["x_m"] = float(x_val)
+            if robot.y_m is None and y_val is not None:
+                changes["y_m"] = float(y_val)
+            if robot.heading_rad is None and h_val is not None:
+                changes["heading_rad"] = float(h_val)
+            if robot.vx_mps is None and len(t) >= 2 and np.ptp(t) > 0:
+                changes["vx_mps"] = float(vx) * FPS
+            if robot.vy_mps is None and len(t) >= 2 and np.ptp(t) > 0:
+                changes["vy_mps"] = float(vy) * FPS
+            if robot.angular_velocity_rad_s is None and omega is not None and len(t) >= 2 and np.ptp(t) > 0:
+                changes["angular_velocity_rad_s"] = float(omega) * FPS
+            if robot.infrared is None:
+                changes["infrared"] = True
+
+            if (
+                ("vx_mps" in changes or "vy_mps" in changes or "angular_velocity_rad_s" in changes)
+                and robot.velocity_source == VelocitySource.UNAVAILABLE
+            ):
+                est = getattr(VelocitySource, "ESTIMATED", None)
+                if est is not None:
+                    changes["velocity_source"] = est
+
+            updated[robot_id] = replace(robot, **changes)
+
+            print(updated[robot_id])
+            pts.append((self._frame, float(x_val), float(y_val), float(h_val)))
+            pts = pts[-self.history_length :]
+            self._points_robot[key] = pts
+
+        return updated
+
+        
     def update_robot(self, raw_world_state: WorldState) -> WorldState:
         """Update the filter with a new raw WorldState and return the filtered WorldState."""
         # For now, we are not filtering robot positions, so just return the raw state
-        return raw_world_state
+        blue = self._update_team_robots("blue", raw_world_state.robots_blue)
+        yellow = self._update_team_robots("yellow", raw_world_state.robots_yellow)
+        return replace(raw_world_state, robots_blue=blue, robots_yellow=yellow)
 
     def update(self, raw_world_state: WorldState) -> WorldState:
             """Update the filter with a new raw WorldState and return the filtered WorldState."""
-            return self.update_ball(raw_world_state)
+            filtered_state = self.update_ball(raw_world_state)
+            #return filtered_state
+            return self.update_robot(filtered_state)
+
     
