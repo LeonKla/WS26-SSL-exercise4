@@ -575,7 +575,7 @@ class StrikerStrategy:
             vx_mps = approach_velocity_x,
             vy_mps = approach_velocity_y,
             angular_velocity_rad_s = max(-3, min(3, 4 * angle_error)),
-            dribbler = distance < 0.3)
+            dribbler = True if distance < 0.3 else False)
 
             if check_has_ball(striker, b):
                 self.phase = "SHOOT_BALL"
