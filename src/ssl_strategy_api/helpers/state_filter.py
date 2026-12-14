@@ -31,7 +31,7 @@ class WorldStateFilter:
 
         self._frame += 1
         ball = raw_world_state.ball
-        print(f"WorldState:raw: frame={self._frame}, state={raw_world_state.ball}")  # Debug print
+        #print(f"WorldState:raw: frame={self._frame}, state={raw_world_state.ball}")  # Debug print
         
         if ball is not None:
                     # If the ball has moved a lot since the last sighting, assume it was a respawn and drop the history
@@ -83,7 +83,7 @@ class WorldStateFilter:
         self._last_raw_state = raw_world_state
         self._last_filtered_state = filtered
  # Debug print
-        print(filtered.ball)
+        #print(filtered.ball)
         return filtered
 
 
