@@ -140,6 +140,7 @@ class WorldStateFilter:
             y_val = float(robot.y_m) if robot.y_m is not None else y_est
             h_val = float(robot.heading_rad) if robot.heading_rad is not None else h_est
 
+        
             changes: dict[str, object] = {}
             if robot.x_m is None and x_val is not None:
                 changes["x_m"] = float(x_val)
@@ -151,10 +152,6 @@ class WorldStateFilter:
                 changes["vx_mps"] = float(vx) * FPS
             if robot.vy_mps is None and len(t) >= 2 and np.ptp(t) > 0:
                 changes["vy_mps"] = float(vy) * FPS
-            if robot.angular_velocity_rad_s is None and omega is not None and len(t) >= 2 and np.ptp(t) > 0:
-                changes["angular_velocity_rad_s"] = float(omega) * FPS
-            if robot.infrared is None:
-                changes["infrared"] = True
 
             if (
                 ("vx_mps" in changes or "vy_mps" in changes or "angular_velocity_rad_s" in changes)
@@ -166,7 +163,7 @@ class WorldStateFilter:
 
             updated[robot_id] = replace(robot, **changes)
 
-            print(updated[robot_id])
+            #print('updated', updated[robot_id])
             pts.append((self._frame, float(x_val), float(y_val), float(h_val)))
             pts = pts[-self.history_length :]
             self._points_robot[key] = pts
@@ -184,6 +181,7 @@ class WorldStateFilter:
     def update(self, raw_world_state: WorldState) -> WorldState:
             """Update the filter with a new raw WorldState and return the filtered WorldState."""
             filtered_state = self.update_ball(raw_world_state)
+            #print(raw_world_state)
             #return filtered_state
             return self.update_robot(filtered_state)
 

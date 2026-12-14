@@ -19,3 +19,4 @@ In the larger area it meets other robots more often. Crash fouls only count abov
 14.12.2026 - Anita (ball-filter)
 The vanishing prob of the ball lead to stopping the programm, because we never handled a None Type.
 If the ball vanishes in the first frame, the linear regression doesnt work, needs to be initilized with 0.0, 0.0, 0.0, 0.0
+There is no angular velocity and infrared anymore
