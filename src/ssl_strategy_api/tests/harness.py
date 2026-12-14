@@ -35,8 +35,10 @@ SLOT_CONFIGS: Dict[Tuple[bool, int], TeamConfig] = {
 }
 
 # Safe physical front clearance when spawning a ball in front of a robot's kicker
-FRONT_BALL_OFFSET_M = ROBOT_RADIUS_M + BALL_RADIUS_M + 0.005  # ~0.1165 m
-SETTLE_POS_TOL_M = 0.07
+FRONT_BALL_OFFSET_M = ROBOT_RADIUS_M + BALL_RADIUS_M + 0.018  # ~0.130 m (avoids spawn bump)
+SETTLE_POS_TOL_M = 0.11
+SETTLE_RETRY_INTERVAL_S = 0.35
+RAW_BALL_MISSING_LIMIT_S = 0.22  # if raw grSim vision sees no ball this long, it flew off the table
 
 
 def load_strategy_class(spec: str) -> Callable[[], Any]:
@@ -211,52 +213,78 @@ SUMMARY_CSV_FIELDS = [
 ]
 
 
+def _brake_active_robots(connection: Any, duration_s: float = 0.16) -> None:
+    """Send zero-velocity commands for a few frames so ODE robot momentum dies before teleporting."""
+    end_time = time.monotonic() + duration_s
+    connection.stop_robots()
+    while time.monotonic() < end_time:
+        connection.stop_robots()
+        connection.read_state(0.05)
+
+
 def _settle_layout(
     connection: Any,
     robots: Sequence[Tuple[bool, int, float, float, float]],
     ball: Tuple[float, float],
-    timeout_s: float = 2.0,
+    timeout_s: float = 3.5,
 ) -> Tuple[WorldState, float]:
-    """Teleport layout, stop wheels, and wait until vision confirms positions at rest."""
-    connection.stop_robots()
+    """Brake residual ODE momentum, teleport layout, and wait until vision confirms rest."""
+    _brake_active_robots(connection)
     connection.place(robots, ball)
     connection.stop_robots()
+    last_place_time = time.monotonic()
 
-    deadline = time.monotonic() + timeout_s
+    deadline = last_place_time + timeout_s
     matched_frames = 0
+    last_issue = "no vision frames received"
+
     while time.monotonic() < deadline:
         connection.stop_robots()
         result = connection.read_state(0.2)
         if result is None:
             continue
         state, now = result
+
+        mismatch = None
         if state.ball is None:
-            matched_frames = 0
-            continue
-        if math.hypot(state.ball.x_m - ball[0], state.ball.y_m - ball[1]) > SETTLE_POS_TOL_M:
-            matched_frames = 0
-            continue
+            mismatch = "ball missing from vision"
+        else:
+            ball_err = math.hypot(state.ball.x_m - ball[0], state.ball.y_m - ball[1])
+            if ball_err > SETTLE_POS_TOL_M:
+                mismatch = f"ball at ({state.ball.x_m:.2f}, {state.ball.y_m:.2f}) != ({ball[0]:.2f}, {ball[1]:.2f})"
 
-        all_robots_settled = True
-        for is_yellow, rid, rx, ry, _ in robots:
-            team_map = state.robots_yellow if is_yellow else state.robots_blue
-            obs = team_map.get(rid)
-            if obs is None or math.hypot(obs.x_m - rx, obs.y_m - ry) > SETTLE_POS_TOL_M:
-                all_robots_settled = False
-                break
+        if mismatch is None:
+            for is_yellow, rid, rx, ry, _ in robots:
+                team_map = state.robots_yellow if is_yellow else state.robots_blue
+                obs = team_map.get(rid)
+                if obs is None:
+                    mismatch = f"robot (yellow={is_yellow}, id={rid}) missing from vision"
+                    break
+                r_err = math.hypot(obs.x_m - rx, obs.y_m - ry)
+                if r_err > SETTLE_POS_TOL_M:
+                    mismatch = (
+                        f"robot (yellow={is_yellow}, id={rid}) at ({obs.x_m:.2f}, {obs.y_m:.2f}) "
+                        f"!= ({rx:.2f}, {ry:.2f})"
+                    )
+                    break
 
-        if all_robots_settled:
+        if mismatch is None:
             matched_frames += 1
-            if matched_frames >= 2 and state.ball.vx_mps is not None:
+            if matched_frames >= 2 and state.ball is not None and state.ball.vx_mps is not None:
                 return state, now
         else:
+            last_issue = mismatch
             matched_frames = 0
-            # Re-send placement once if a UDP replacement packet was dropped
-            connection.place(robots, ball)
+            # Throttle replacement retries so we do not reset FrameVelocityEstimator every frame
+            if time.monotonic() - last_place_time >= SETTLE_RETRY_INTERVAL_S:
+                connection.stop_robots()
+                connection.place(robots, ball)
+                connection.stop_robots()
+                last_place_time = time.monotonic()
 
     raise RuntimeError(
-        "grSim vision did not confirm the placed start layout within {:.1f}s. "
-        "Check that grSim is running with 4 cameras and Division B (9x6 m).".format(timeout_s)
+        f"grSim vision did not confirm the placed start layout within {timeout_s:.1f}s "
+        f"(last mismatch: {last_issue})."
     )
 
 
@@ -336,6 +364,9 @@ def run_single_episode(
     setup.meta.setdefault("sub_metric", 0)
     setup.meta["start_time"] = start_time
 
+    last_ball = initial_state.ball
+    ball_missing_since: Optional[float] = None
+
     try:
         while True:
             result = connection.read_state(0.5)
@@ -344,19 +375,22 @@ def run_single_episode(
             state, now = result
             elapsed = max(0.0, now - start_time)
 
-            if state.ball is not None and state.ball.vx_mps is not None:
-                b_ooa, y_ooa = out_of_area.update(state, now)
-                b_foul, y_foul = crashes.update(state)
-                blue_ooa += b_ooa
-                yellow_ooa += y_ooa
-                blue_fouls += b_foul
-                yellow_fouls += y_foul
+            b_ooa, y_ooa = out_of_area.update(state, now)
+            b_foul, y_foul = crashes.update(state)
+            blue_ooa += b_ooa
+            yellow_ooa += y_ooa
+            blue_fouls += b_foul
+            yellow_fouls += y_foul
 
-                setup.meta["blue_ooa"] = blue_ooa
-                setup.meta["yellow_ooa"] = yellow_ooa
-                setup.meta["blue_fouls"] = blue_fouls
-                setup.meta["yellow_fouls"] = yellow_fouls
+            setup.meta["blue_ooa"] = blue_ooa
+            setup.meta["yellow_ooa"] = yellow_ooa
+            setup.meta["blue_fouls"] = blue_fouls
+            setup.meta["yellow_fouls"] = yellow_fouls
 
+            if state.ball is not None:
+                ball_missing_since = None
+                last_ball = state.ball
+                # Always run referee when ball position exists (catches goal/out_of_bounds even if vx_mps is None)
                 ref_reason = referee.update(state, now)
                 if ref_reason == "goal":
                     goals += 1
@@ -368,6 +402,30 @@ def run_single_episode(
                     if verdict is not None:
                         success_bool, outcome = verdict
                         break
+            else:
+                # Raw grSim vision has 0% internal vanish noise: if state.ball stays None,
+                # the ball physically flew over the wall / off the green table out of camera range.
+                if ball_missing_since is None:
+                    ball_missing_since = now
+                elif (now - ball_missing_since) >= RAW_BALL_MISSING_LIMIT_S:
+                    off_reason = "out_of_bounds"
+                    if last_ball is not None:
+                        px = last_ball.x_m + (last_ball.vx_mps or 0.0) * 0.15
+                        py = last_ball.y_m + (last_ball.vy_mps or 0.0) * 0.15
+                        half_len = state.field.length_m / 2.0
+                        half_goal = state.field.goal_width_m / 2.0
+                        if px >= half_len - 0.08 and abs(py) <= half_goal:
+                            off_reason = "goal"
+                            goals += 1
+                        elif px <= -half_len + 0.08 and abs(py) <= half_goal:
+                            off_reason = "own_goal"
+                    if setup.on_step is not None:
+                        verdict = setup.on_step(state, elapsed, off_reason, setup.meta)
+                        if verdict is not None:
+                            success_bool, outcome = verdict
+                            break
+                    success_bool, outcome = False, off_reason
+                    break
 
             if elapsed >= max_duration:
                 if "on_timeout" in setup.meta:
@@ -375,9 +433,6 @@ def run_single_episode(
                 else:
                     success_bool, outcome = False, "timeout"
                 break
-
-            if state.ball is None or state.ball.vx_mps is None:
-                continue
 
             seen = noise.apply(state)
             _send_slot_intents(connection, state, seen, setup.controllers, setup.noisy_slots)
