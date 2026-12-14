@@ -19,6 +19,19 @@ def _unwrap_headings(headings: list[float]) -> np.ndarray:
         unwrapped.append(unwrapped[-1] + delta)
     return np.array(unwrapped, dtype=float)
 
+def _gaussian_smooth_last(values: np.ndarray, sigma_frames: float = 1.5) -> float:
+    """Causal Gaussian weighted value at the newest sample (last element)."""
+    if len(values) == 0:
+        return 0.0
+    if len(values) == 1 or sigma_frames <= 0.0:
+        return float(values[-1])
+
+    # Relative frame offsets: e.g. [-3, -2, -1, 0] for 4 points
+    offsets = np.arange(-(len(values) - 1), 1, dtype=float)
+    weights = np.exp(-0.5 * (offsets / sigma_frames) ** 2)
+    weights /= np.sum(weights)
+    return float(np.dot(weights, values))
+
 class WorldStateFilter:
     """Smooths the ball with a line fit over recent frames and bridges short dropouts."""
 
@@ -140,18 +153,27 @@ class WorldStateFilter:
             y_val = float(robot.y_m) if robot.y_m is not None else y_est
             h_val = float(robot.heading_rad) if robot.heading_rad is not None else h_est
 
+            temp_pts = list(pts) + [(self._frame, x_val, y_val, h_val)]
+            temp_pts = temp_pts[-self.history_length :]
+            _, x_win, y_win, h_win = np.array(temp_pts, dtype=float).T
+            h_win_unwrapped = _unwrap_headings(h_win.tolist())
+
+            x_smooth = _gaussian_smooth_last(x_win)
+            y_smooth = _gaussian_smooth_last(y_win)
+            h_smooth = _wrap_angle(_gaussian_smooth_last(h_win_unwrapped))
+
         
-            changes: dict[str, object] = {}
-            if robot.x_m is None and x_val is not None:
-                changes["x_m"] = float(x_val)
-            if robot.y_m is None and y_val is not None:
-                changes["y_m"] = float(y_val)
-            if robot.heading_rad is None and h_val is not None:
-                changes["heading_rad"] = float(h_val)
+            changes: dict[str, object] = {
+                "x_m": x_smooth,
+                "y_m": y_smooth,
+                "heading_rad": h_smooth,
+            }
             if robot.vx_mps is None and len(t) >= 2 and np.ptp(t) > 0:
                 changes["vx_mps"] = float(vx) * FPS
             if robot.vy_mps is None and len(t) >= 2 and np.ptp(t) > 0:
                 changes["vy_mps"] = float(vy) * FPS
+            if robot.angular_velocity_rad_s is None and omega is not None and len(t) >= 2 and np.ptp(t) > 0:
+                changes["angular_velocity_rad_s"] = float(omega) * FPS
 
             if (
                 ("vx_mps" in changes or "vy_mps" in changes or "angular_velocity_rad_s" in changes)
@@ -164,7 +186,7 @@ class WorldStateFilter:
             updated[robot_id] = replace(robot, **changes)
 
             #print('updated', updated[robot_id])
-            pts.append((self._frame, float(x_val), float(y_val), float(h_val)))
+            pts.append((self._frame, x_smooth, y_smooth, h_smooth))
             pts = pts[-self.history_length :]
             self._points_robot[key] = pts
 
@@ -183,6 +205,9 @@ class WorldStateFilter:
             filtered_state = self.update_ball(raw_world_state)
             #print(raw_world_state)
             #return filtered_state
-            return self.update_robot(filtered_state)
+            
+            state=  self.update_robot(filtered_state)
+            return state
+            #return raw_world_state
 
     
