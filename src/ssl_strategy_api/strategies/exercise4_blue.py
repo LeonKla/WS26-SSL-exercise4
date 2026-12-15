@@ -780,15 +780,31 @@ class StrikerStrategy:
             kick_speed_mps=0.0,
         )
 
+    def _shield_heading(self, striker, interceptor, fallback_heading: float) -> float:
+        """Compute a heading that keeps the striker's body between the ball and the interceptor."""
+        if interceptor is None:
+            return fallback_heading
+
+        away_angle = math.atan2(
+            striker.y_m - interceptor.y_m,
+            striker.x_m - interceptor.x_m,
+        )
+        goal_angle = math.atan2(-striker.y_m, GOAL_X - striker.x_m)
+        diff = wrap_angle(away_angle - goal_angle)
+
+        shield_offset = clamp(diff, -1.83, 1.83)
+        return wrap_angle(goal_angle + shield_offset)
+
     def _step_carry(self, state: WorldState, striker) -> RobotIntent:
-        goalie = state.robots_yellow.get(GOALIE_ID)
+        goalie = state.robots_yellow.get(0)
         if goalie is None:
             return RobotIntent()
+
+        interceptor = state.robots_yellow.get(1)
 
         dx_rep, dy_rep = 3.0 - striker.x_m, 0.0 - striker.y_m
         self.distance_reposition = max(math.hypot(dx_rep, dy_rep), 1e-6)
         speed = clamp(4.0 * self.distance_reposition, 0.3, 2.0)
-        angle_to_goal = wrap_angle(math.atan2(-striker.y_m, GOAL_X - striker.x_m) - striker.heading_rad)
 
         vx, vy = brake_inside_area(
             striker,
@@ -796,6 +812,16 @@ class StrikerStrategy:
             speed * dy_rep / self.distance_reposition,
             self.striker_area,
         )
+
+        # Turn body away from the interceptor while carrying if interceptor is close (< 1.6 m)
+        goal_angle = math.atan2(-striker.y_m, GOAL_X - striker.x_m)
+        if interceptor is not None and math.hypot(interceptor.x_m - striker.x_m, interceptor.y_m - striker.y_m) < 1.6:
+            desired_heading = self._shield_heading(striker, interceptor, goal_angle)
+        else:
+            desired_heading = goal_angle
+
+        angle_err = wrap_angle(desired_heading - striker.heading_rad)
+
         if self.distance_reposition < 0.4:
             if abs(goalie.y_m) > 1.0:
                 self.aim_y = 0.0
@@ -805,7 +831,7 @@ class StrikerStrategy:
         return RobotIntent(
             vx_mps=vx,
             vy_mps=vy,
-            angular_velocity_rad_s=clamp(8.0 * angle_to_goal, -3.0, 3.0),
+            angular_velocity_rad_s=clamp(8.0 * angle_err, -3.0, 3.0),
             dribbler=True,
         )
 
