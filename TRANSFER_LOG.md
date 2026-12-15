@@ -20,6 +20,9 @@ In the larger area it meets other robots more often. Crash fouls only count abov
 The vanishing prob of the ball lead to stopping the programm, because we never handled a None Type.
 If the ball vanishes in the first frame, the linear regression doesnt work, needs to be initilized with 0.0, 0.0, 0.0, 0.0
 
+14.12.20 - Leon (tests)
+Solved the bugs that caused a missing camera error, resolved an error that let the ball go outside of the field in many testcases. 
+
 15.12.2026 - Anton (goalie)
 Problem: with vision noise the goalie lost almost every 1v1 against our striker (vs_striker test, 8 seeds):
     no noise 8/8 saved, medium noise (10 mm, 4 deg, 15 % vanish) only 1/8 saved and the ball was touched in 1/8.
