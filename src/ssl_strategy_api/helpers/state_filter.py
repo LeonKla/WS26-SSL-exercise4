@@ -126,7 +126,7 @@ class _RobotKF:
         q_vel = 2.5 * dt
         q_ang = 1e-4
         # prediction noise covariance (5,5)
-        Q = np.diag([q_pos, q_pos, q_vel, q_vel, q_ang, 20.0 * dt])
+        Q = np.diag([q_pos, q_pos, q_vel, q_vel, q_ang, 5.0 * dt])
 
         #predict next state mean
         self.x = F @ self.x
