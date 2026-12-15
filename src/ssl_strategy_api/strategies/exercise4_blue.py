@@ -235,7 +235,7 @@ def goal_shot_score(
 
     # Check if shot stays inside the goal posts (with small safety margin for ball radius)
     y_goal = striker.y_m + uy * d_goal
-    if abs(y_goal) >= 0.45:
+    if abs(y_goal) >= 0.38:
         return 0.0
 
     # Exact ball travel time to goal line under constant deceleration: d = v0*t - 0.5*a*t^2
@@ -872,96 +872,29 @@ class StrikerStrategy:
         shield_offset = clamp(diff, -1.83, 1.83)
         return wrap_angle(goal_angle + shield_offset)
 
-    def _step_carry(self, state: WorldState, striker) -> RobotIntent:
-        goalie = state.robots_yellow.get(0)
-        if goalie is None:
-            return RobotIntent()
+    def _compensated_goal_heading(self, striker, target_y: float) -> float:
+        """Heading needed so (striker_vel + kick_vel) travels straight to (GOAL_X, target_y)."""
+        dx = GOAL_X - striker.x_m
+        dy = target_y - striker.y_m
+        dist = max(math.hypot(dx, dy), 1e-6)
+        ux, uy = dx / dist, dy / dist
 
-        interceptor = state.robots_yellow.get(1)
-
-        dx_rep, dy_rep = 3.0 - striker.x_m, 0.0 - striker.y_m
-        self.distance_reposition = max(math.hypot(dx_rep, dy_rep), 1e-6)
-        speed = clamp(4.0 * self.distance_reposition, 0.3, 2.0)
-
-        vx, vy = brake_inside_area(
-            striker,
-            speed * dx_rep / self.distance_reposition,
-            speed * dy_rep / self.distance_reposition,
-            self.striker_area,
-        )
-
-        # Turn body away from the interceptor while carrying if interceptor is close (< 1.6 m)
-        goal_angle = math.atan2(-striker.y_m, GOAL_X - striker.x_m)
-        if interceptor is not None and math.hypot(interceptor.x_m - striker.x_m, interceptor.y_m - striker.y_m) < 1.6:
-            desired_heading = self._shield_heading(striker, interceptor, goal_angle)
-        else:
-            desired_heading = goal_angle
-
-        angle_err = wrap_angle(desired_heading - striker.heading_rad)
-
-        if self.distance_reposition < 0.4:
-            if abs(goalie.y_m) > 1.0:
-                self.aim_y = 0.0
-            else:
-                self.aim_y = 0.35 if goalie.y_m < 0.0 else -0.35
-
-        return RobotIntent(
-            vx_mps=vx,
-            vy_mps=vy,
-            angular_velocity_rad_s=clamp(8.0 * angle_err, -3.0, 3.0),
-            dribbler=True,
-        )
-
-    def _step_turning(self, state: WorldState, striker) -> RobotIntent:
-        goalie = state.robots_yellow.get(GOALIE_ID)
-        if goalie is not None:
-            self.aim_y = -AIM_POST_Y if goalie.y_m > striker.y_m * 0.3 else AIM_POST_Y
-
-        angle_to_goal = wrap_angle(math.atan2(self.aim_y - striker.y_m, GOAL_X - striker.x_m) - striker.heading_rad)
-        speed = math.hypot(striker.vx_mps or 0.0, striker.vy_mps or 0.0)
-        turning = abs(striker.angular_velocity_rad_s or 0.0)
-
-        aligned = abs(angle_to_goal) < 0.075
-        calm = speed < 0.4 and turning < 1.0
-        self.steady_steps = self.steady_steps + 1 if (aligned and calm) else 0
-
-        return RobotIntent(angular_velocity_rad_s=clamp(8.0 * angle_to_goal, -3.0, 3.0), dribbler=True)
-
-    def _step_shooting(self) -> RobotIntent:
-        self.steady_steps = 0
-        self.distance_reposition = 1.0
-        return RobotIntent(
-            vx_mps=0.0,
-            vy_mps=0.0,
-            angular_velocity_rad_s=0.0,
-            kick_speed_mps=STRIKER_KICK_SPEED,
-            dribbler=False,
-        )
+        v_perp = (striker.vx_mps or 0.0) * uy - (striker.vy_mps or 0.0) * ux
+        lead = math.asin(clamp(v_perp / STRIKER_KICK_SPEED, -0.55, 0.55))
+        return wrap_angle(math.atan2(dy, dx) + lead)  # '+' cancels lateral motion
 
     def _best_goal_aim(self, striker, goalie) -> float:
-        """Scan candidate y-positions across the goal mouth and return the aim_y with highest goal_shot_score."""
         if goalie is None:
             return 0.0
 
-        best_y = -AIM_POST_Y if goalie.y_m >= 0.0 else AIM_POST_Y
+        best_y = -0.30 if goalie.y_m >= 0.0 else 0.30
         best_score = -1.0
 
-        # Evaluate 9 targets across [-0.40, +0.40] m using virtual headings
+        # Keep targets safely inside the posts: [-0.32, +0.32] m
         for i in range(-4, 5):
-            cand_y = i * 0.10
-            dx = GOAL_X - striker.x_m
-            dy = cand_y - striker.y_m
-            dist = max(math.hypot(dx, dy), 1e-6)
-            ux, uy = dx / dist, dy / dist
-
-            # Compensate heading for striker's current velocity so resultant shot hits cand_y
-            v_perp = (striker.vx_mps or 0.0) * uy - (striker.vy_mps or 0.0) * ux
-            lead = math.asin(clamp(v_perp / STRIKER_KICK_SPEED, -0.55, 0.55))
-            cand_heading = wrap_angle(math.atan2(dy, dx) - lead)
-
-            # Temporarily evaluate goal_shot_score at cand_heading
+            cand_y = i * 0.08
+            cand_heading = self._compensated_goal_heading(striker, cand_y)
             score = goal_shot_score(striker, goalie, STRIKER_KICK_SPEED, cand_heading)
-
             if score > best_score:
                 best_score = score
                 best_y = cand_y
