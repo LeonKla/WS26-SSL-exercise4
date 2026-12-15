@@ -288,21 +288,38 @@ class PasserStrategy:
         reachable = (px0 - reach <= ball.x_m <= px1 + reach) and (py0 - reach <= ball.y_m <= py1 + reach)
         edge = AREA_BRAKE_MARGIN + 0.01
 
-        gx = clamp(ball.x_m, px0 + edge, px1 - edge) if reachable else -2.0
-        gy = clamp(ball.y_m, py0 + edge, py1 - edge) if reachable else 0.0
+        ball_gx = clamp(ball.x_m, px0 + edge, px1 - edge) if reachable else -2.0
+        ball_gy = clamp(ball.y_m, py0 + edge, py1 - edge) if reachable else 0.0
+
+        angle_to_ball = math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m)
+        angle_err = wrap_angle(angle_to_ball - passer.heading_rad)
+        aligned_to_ball = abs(angle_err) <= 0.15  # ~8.5 deg tolerance
+
+        if reachable and not aligned_to_ball:
+            # Hold a safe standoff distance behind the ball until facing it
+            standoff = 0.24
+            gx = clamp(ball.x_m - standoff * math.cos(angle_to_ball), px0 + edge, px1 - edge)
+            gy = clamp(ball.y_m - standoff * math.sin(angle_to_ball), py0 + edge, py1 - edge)
+        else:
+            gx, gy = ball_gx, ball_gy
 
         dx, dy = gx - passer.x_m, gy - passer.y_m
         dist = math.hypot(dx, dy)
-        if dist < 0.05:
+        if dist < 0.03:
             vx, vy = 0.0, 0.0
         else:
             spd = clamp(3.8 * dist, 0.35, MAX_MOVE_SPEED)
             vx, vy = spd * dx / dist, spd * dy / dist
 
         vx, vy = brake_inside_area(passer, vx, vy, self.passer_area)
-        angle_err = wrap_angle(math.atan2(ball.y_m - passer.y_m, ball.x_m - passer.x_m) - passer.heading_rad)
-        turn = clamp(4.5 - angle_err, -MAX_TURN_SPEED, MAX_TURN_SPEED)
-        return RobotIntent(vx_mps=vx, vy_mps=vy, angular_velocity_rad_s=turn, dribbler=True, kick_speed_mps=0.0)
+        turn = clamp(5.5 * angle_err, -MAX_TURN_SPEED, MAX_TURN_SPEED)
+        return RobotIntent(
+            vx_mps=vx,
+            vy_mps=vy,
+            angular_velocity_rad_s=turn,
+            dribbler=aligned_to_ball,
+            kick_speed_mps=0.0,
+        )
 
     def _step_pass(self, state: WorldState, passer, has_ball: bool) -> RobotIntent:
         self.state.hold_steps += 1
