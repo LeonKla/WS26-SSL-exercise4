@@ -23,10 +23,11 @@ POS_Y_MARGIN = 0.90
 MIN_PASS_SPEED = 3.8
 MAX_PASS_SPEED = 4.6
 SIDE_SWITCH_MARGIN = 0.20
+CATCH_STANDOFF = 0.11
 
 MIN_ALIGNED_STEPS = 6
 MIN_HOLD_STEPS_AIMED = 35
-MIN_HOLD_STEPS_FORCED = 100
+MIN_HOLD_STEPS_FORCED = 200
 
 BALL_REACH_BEHIND_LINE = 0.12
 AIM_POST_Y = 0.42
@@ -660,18 +661,124 @@ class StrikerStrategy:
             dribbler=dist < 0.3,
         )
 
-    def _step_position_to_catch(self, striker, ball) -> RobotIntent:
+    def _find_catch_point(self, striker, ball) -> tuple[float, float, float]:
+        """Find the earliest point (gx, gy, t_ball) on the decelerating ball path inside striker_area
+        that the striker can reach and brake at before the ball arrives.
+        """
         x0, x1, y0, y1 = self.striker_area
-        gx = clamp(x0 + 1.0, x0 + 0.40, x1 - 0.45)
+        margin = AREA_BRAKE_MARGIN + 0.08
+        ix_min, ix_max = x0 + margin, x1 - margin
+        iy_min, iy_max = y0 + margin, y1 - margin
+
         bvx = ball.vx_mps or 0.0
         bvy = ball.vy_mps or 0.0
-        if abs(bvx) > 0.25 and ball.x_m < gx:
-            t_cross = clamp((gx - ball.x_m) / bvx, 0.02, 0.85)
-            target_y = ball.y_m + bvy * t_cross
+        v0 = math.hypot(bvx, bvy)
+
+        # Fallback if ball is nearly stationary
+        if v0 < 0.20:
+            gx = clamp(ball.x_m, ix_min, ix_max)
+            gy = clamp(ball.y_m, iy_min, iy_max)
+            return gx, gy, 0.0
+
+        ux, uy = bvx / v0, bvy / v0
+        t_stop = v0 / BALL_DECELERATION
+        d_stop = (v0 * v0) / (2.0 * BALL_DECELERATION)
+
+        # Clip ball ray to striker_area x-bounds and maximum roll distance
+        if ux > 1e-4:
+            d_enter = max(0.0, (ix_min - ball.x_m) / ux)
+            d_exit = min(d_stop, (ix_max - ball.x_m) / ux)
+        elif ux < -1e-4:
+            d_enter = max(0.0, (ix_max - ball.x_m) / ux)
+            d_exit = min(d_stop, (ix_min - ball.x_m) / ux)
         else:
-            target_y = ball.y_m
-        gy = clamp(target_y, y0 + 0.35, y1 - 0.35)
-        return self._move_to_point(striker, gx, gy, ball.x_m, ball.y_m)
+            d_enter, d_exit = 0.0, d_stop
+
+        if d_exit <= d_enter:
+            gx = clamp(ball.x_m + ux * d_stop, ix_min, ix_max)
+            gy = clamp(ball.y_m + uy * d_stop, iy_min, iy_max)
+            return gx, gy, t_stop
+
+        # Robot ramp constants (v_max = 2.0 m/s @ a = 4.0 m/s^2 -> 0.5 s over 0.5 m)
+        t_ramp = ROBOT_MAX_SPEED / ROBOT_ACCELERATION
+        d_ramp = 0.5 * ROBOT_ACCELERATION * t_ramp * t_ramp
+
+        def striker_travel_time(px: float, py: float) -> float:
+            # Account for current striker velocity along the vector toward the catch point
+            rx, ry = px - striker.x_m, py - striker.y_m
+            dist = math.hypot(rx, ry)
+            if dist < 0.03:
+                return 0.0
+            v_along = ((striker.vx_mps or 0.0) * rx + (striker.vy_mps or 0.0) * ry) / dist
+            effective_dist = max(0.0, dist - max(0.0, v_along) * 0.15)
+            if effective_dist <= d_ramp:
+                return math.sqrt(2.0 * effective_dist / ROBOT_ACCELERATION)
+            return t_ramp + (effective_dist - d_ramp) / ROBOT_MAX_SPEED
+
+        best_spot = None
+        best_margin = -1e9
+        samples = 24
+
+        for i in range(samples + 1):
+            d = d_enter + (d_exit - d_enter) * (i / samples)
+            bx = ball.x_m + ux * d
+            by = ball.y_m + uy * d
+            if not (iy_min <= by <= iy_max):
+                continue
+
+            # Exact ball arrival time under constant deceleration: d = v0*t - 0.5*a*t^2
+            disc = max(0.0, v0 * v0 - 2.0 * BALL_DECELERATION * d)
+            t_ball = (v0 - math.sqrt(disc)) / BALL_DECELERATION
+
+            # Place robot center slightly behind the ball along its path so the dribbler meets the ball front-on
+            gx = clamp(bx - CATCH_STANDOFF * ux, ix_min, ix_max)
+            gy = clamp(by - CATCH_STANDOFF * uy, iy_min, iy_max)
+
+            t_robot = striker_travel_time(gx, gy)
+            margin_s = t_ball - t_robot
+
+            # Pick the earliest reachable point with >= 0.06s safety buffer; otherwise maximize time margin
+            if margin_s >= 0.06:
+                return gx, gy, t_ball
+            if margin_s > best_margin:
+                best_margin = margin_s
+                best_spot = (gx, gy, t_ball)
+
+        if best_spot is not None:
+            return best_spot
+
+        gx = clamp(ball.x_m + ux * min(d_stop, d_exit), ix_min, ix_max)
+        gy = clamp(ball.y_m + uy * min(d_stop, d_exit), iy_min, iy_max)
+        return gx, gy, t_stop
+
+    def _step_position_to_catch(self, striker, ball) -> RobotIntent:
+        gx, gy, _ = self._find_catch_point(striker, ball)
+
+        dx, dy = gx - striker.x_m, gy - striker.y_m
+        dist = math.hypot(dx, dy)
+
+        if dist < 0.02:
+            vx, vy = 0.0, 0.0
+        else:
+            # Braking profile: v_cmd <= sqrt(2 * a_brake * dist) so striker arrives at 0 m/s without bouncing the ball
+            v_brake = math.sqrt(2.0 * (ROBOT_ACCELERATION * 0.85) * dist)
+            spd = min(ROBOT_MAX_SPEED, v_brake)
+            vx, vy = spd * (dx / dist), spd * (dy / dist)
+
+        vx, vy = brake_inside_area(striker, vx, vy, self.striker_area)
+
+        # Face directly into the incoming ball vector so the dribbler absorbs momentum cleanly
+        angle_to_ball = math.atan2(ball.y_m - striker.y_m, ball.x_m - striker.x_m)
+        angle_err = wrap_angle(angle_to_ball - striker.heading_rad)
+        turn = clamp(7.5 * angle_err, -MAX_STRIKER_TURN, MAX_STRIKER_TURN)
+
+        return RobotIntent(
+            vx_mps=vx,
+            vy_mps=vy,
+            angular_velocity_rad_s=turn,
+            dribbler=True,
+            kick_speed_mps=0.0,
+        )
 
     def _step_carry(self, state: WorldState, striker) -> RobotIntent:
         goalie = state.robots_yellow.get(GOALIE_ID)
