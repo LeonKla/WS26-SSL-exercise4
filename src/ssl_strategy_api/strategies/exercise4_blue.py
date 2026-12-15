@@ -1,5 +1,4 @@
 from dataclasses import dataclass, replace
-import math
 from typing import Mapping
 
 from ssl_strategy_api import RobotIntent, TeamConfig, VelocitySource, WorldState
@@ -8,10 +7,12 @@ from ssl_strategy_api.helpers.state_filter import WorldStateFilter
 TEAM_NAME = "Gradient Defenders"
 PASSER_ID = 0
 STRIKER_ID = 1
+GOALIE_ID = 0
+INTERCEPTOR_ID = 1
 
 PASSER_AREA = (-3.5, -1.5, -3.0, 3.0)
+INTERCEPTOR_AREA = (-1.5, 3.5, -3.0, 3.0)
 STRIKER_AREA = (1.5, 3.5, -3.0, 3.0)
-INTERCEPTOR_X_BOUNDS = (-1.5, 1.5)
 FIELD_HALF_WIDTH = 3.0
 
 MAX_MOVE_SPEED = 5.0
@@ -25,7 +26,7 @@ SIDE_SWITCH_MARGIN = 0.20
 
 MIN_ALIGNED_STEPS = 6
 MIN_HOLD_STEPS_AIMED = 35
-MIN_HOLD_STEPS_FORCED = 50
+MIN_HOLD_STEPS_FORCED = 100
 
 BALL_REACH_BEHIND_LINE = 0.12
 AIM_POST_Y = 0.42
@@ -37,9 +38,8 @@ STRIKER_KICK_SPEED = 5.0
 AREA_BRAKE_MARGIN = 0.06
 AREA_BRAKE_DECELERATION = 2.5
 ROBOT_MAX_SPEED = 2.0
-
-PASS_PLAN: dict[str, tuple[float, float] | None] = {"target": None}
-
+ROBOT_ACCELERATION = 4.0
+BALL_DECELERATION = 0.7
 
 def clamp(val: float, low: float, high: float) -> float:
     return max(low, min(high, val))
@@ -130,6 +130,79 @@ def _limit_axis_velocity(
     return cmd_vel
 
 
+import math
+
+
+def pass_catch_score(
+    passer,
+    catcher,
+    kick_speed: float,
+    catcher_area: tuple[float, float, float, float] = (1.5, 3.5, -3.0, 3.0),
+    catch_radius: float = 0.14,
+    area_margin: float = 0.12,
+    latency_s: float = 0.03,
+) -> float:
+    """Return max(t_ball / t_striker) along the kick trajectory inside striker_area.
+
+    Score semantics:
+      - > 1.0 : Striker arrives early (e.g. 1.5 = 50% spare time margin)
+      - == 1.0: Barely catchable (arrives at exact same instant as ball)
+      - < 1.0 : Not enough time to reach any point in striker_area (0.0 if out of bounds / unreachable)
+    """
+    if passer is None or catcher is None or kick_speed <= 0.0:
+        return 0.0
+
+    vx0 = (passer.vx_mps or 0.0) + kick_speed * math.cos(passer.heading_rad)
+    vy0 = (passer.vy_mps or 0.0) + kick_speed * math.sin(passer.heading_rad)
+    v0 = math.hypot(vx0, vy0)
+    if v0 <= 0.2 or vx0 <= 0.1:
+        return 0.0
+
+    ux, uy = vx0 / v0, vy0 / v0
+    x0, x1, y0, y1 = catcher_area
+    ix_min, ix_max = x0 + area_margin, x1 - area_margin
+    iy_min, iy_max = y0 + area_margin, y1 - area_margin
+
+    t_stop = v0 / BALL_DECELERATION
+    d_stop = (v0 * v0) / (2.0 * BALL_DECELERATION)
+
+    d_enter = max(0.0, (ix_min - passer.x_m) / ux)
+    d_exit = min(d_stop, (ix_max - passer.x_m) / ux)
+    if d_exit <= d_enter:
+        return 0.0
+
+    t_ramp = ROBOT_MAX_SPEED / ROBOT_ACCELERATION
+    d_ramp = 0.5 * ROBOT_ACCELERATION * t_ramp * t_ramp
+
+    def catcher_time_to(px: float, py: float) -> float:
+        dist = max(0.0, math.hypot(px - catcher.x_m, py - catcher.y_m) - catch_radius)
+        if dist <= d_ramp:
+            return latency_s + math.sqrt(2.0 * dist / ROBOT_ACCELERATION)
+        return latency_s + t_ramp + (dist - d_ramp) / ROBOT_MAX_SPEED
+
+    best_score = 0.0
+    samples = 20
+    for i in range(samples + 1):
+        d = d_enter + (d_exit - d_enter) * (i / samples)
+        bx = passer.x_m + ux * d
+        by = passer.y_m + uy * d
+
+        if not (iy_min <= by <= iy_max):
+            continue
+
+        disc = max(0.0, v0 * v0 - 2.0 * BALL_DECELERATION * d)
+        t_ball = (v0 - math.sqrt(disc)) / BALL_DECELERATION
+        if t_ball <= 0.0 or t_ball > t_stop:
+            continue
+
+        t_catcher = catcher_time_to(bx, by)
+        score = t_ball / max(t_catcher, 1e-6)
+        if score > best_score:
+            best_score = score
+
+    return best_score
+
+
 def brake_inside_area(
     robot,
     vx: float,
@@ -211,7 +284,7 @@ class PasserStrategy:
         if t_end <= 0.0 or t_end > 2.5:
             return False
 
-        ix0, ix1 = INTERCEPTOR_X_BOUNDS
+        ix0, ix1, _, _ = INTERCEPTOR_AREA
         for i in range(1, 26):
             t = t_end * (i / 25)
             px = passer.x_m + vx * t
@@ -231,40 +304,92 @@ class PasserStrategy:
         )
 
     def _pick_target(self, state: WorldState) -> tuple[float, float, bool]:
+        """Choose a pass target (tx, ty) in striker_area and check if the passing lane is clear."""
         sx0, sx1, sy0, sy1 = self.striker_area
+
+        # Target depth: 0.85 m inside the striker area's front edge (x = 2.35 m), safely away from borders
         tx = clamp(sx0 + 0.85, sx0 + 0.50, sx1 - 0.60)
+        # Safe vertical bounds ([-1.95, 1.95]) so passes never risk going out of bounds on the sidelines
         min_ty, max_ty = sy0 + TARGET_Y_MARGIN, sy1 - TARGET_Y_MARGIN
 
         striker = state.robots_blue.get(STRIKER_ID)
-        interceptor = state.robots_yellow.get(1)
+        interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
         ball = state.ball
 
+        # Vertical offset of the interceptor relative to our striker
         offset_y = (
             interceptor.y_m - striker.y_m
             if interceptor is not None and striker is not None
             else None
         )
+
+        # Only switch pass sides if we have no prior target OR the interceptor clearly crossed past the striker
+        # (prevents vision noise around offset_y ≈ 0 from oscillating the target every frame)
         if offset_y is not None and (self.pass_side_ty is None or abs(offset_y) > SIDE_SWITCH_MARGIN):
+            # Interceptor below striker -> pass high (+y); interceptor above -> pass low (-y)
             ty = max_ty if offset_y < 0.0 else min_ty
         elif self.pass_side_ty is not None:
+            # Keep previous side if interceptor vanished for 1 frame or sits inside the deadband
             ty = self.pass_side_ty
         elif interceptor is not None:
+            # Fallback if striker is missing: aim to the opposite half of the field from the interceptor
             ty = min_ty if interceptor.y_m >= 0.0 else max_ty
         else:
+            # Fallback if interceptor is missing: pass directly to the striker's y-position
             ty = striker.y_m if striker is not None else 0.0
 
         ty = clamp(ty, min_ty, max_ty)
-        self.pass_side_ty = ty
+        self.pass_side_ty = ty  # Persist chosen side for hysteresis on subsequent frames
 
+        # Use current ball position (or passer-area center if vanished) as start of the pass segment
         start_x = ball.x_m if ball is not None else 0.5 * (self.passer_area[0] + self.passer_area[1])
         start_y = ball.y_m if ball is not None else ty
+
+        # Perpendicular distance from the interceptor to the pass line segment (start -> target)
         clearance = (
             seg_dist(interceptor.x_m, interceptor.y_m, start_x, start_y, tx, ty)
             if interceptor is not None
             else 3.0
         )
-        PASS_PLAN["target"] = (tx, ty)
+
+        # Share chosen target with StrikerStrategy so it can pre-position at (tx, ty)
         return tx, ty, clearance >= 0.50
+
+    def _best_kick_speed(self, state: WorldState, passer) -> tuple[float, float, float]:
+        """Search kick speeds in [2.5, 5.0) and pick the one maximizing (striker_score - interceptor_score).
+
+        Returns:
+            (best_kick_speed, striker_score, interceptor_score)
+        """
+        passer = state.robots_blue.get(PASSER_ID)
+        striker = state.robots_blue.get(STRIKER_ID)
+        interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
+
+        best_spd = self.min_pass_speed
+        best_utility = -1e9
+        best_s_score = 0.0
+        best_i_score = 1.0
+
+        # Iterate over candidate kick speeds: 2.5, 2.6, ..., 5.0 m/s
+        for step in range(25, 51):
+            spd = step * 0.1
+
+            s_score = pass_catch_score(passer, striker, spd)
+            # Skip speeds where the striker cannot reach the ball in time (< 1.0) or ball goes out of bounds (0.0)
+            if s_score <= 1.0:
+                continue
+
+            i_score = pass_catch_score(passer, interceptor, spd, INTERCEPTOR_AREA)
+
+            # Utility balances high striker catch margin against low interceptor reachability
+            utility = s_score - 1.4 * i_score
+            if utility > best_utility:
+                best_utility = utility
+                best_spd = spd
+                best_s_score = s_score
+                best_i_score = i_score
+
+        return best_spd, best_s_score, best_i_score
 
     def _update_phase(self, passer, ball, has_ball: bool) -> None:
         if self.state.prev_ball is not None:
@@ -323,8 +448,10 @@ class PasserStrategy:
 
     def _step_pass(self, state: WorldState, passer, has_ball: bool) -> RobotIntent:
         self.state.hold_steps += 1
-        tx, ty, lane_safe = self._pick_target(state)
-        kick_spd = self._compute_pass_speed(state, passer, tx, ty)
+        tx, ty, _ = self._pick_target(state)
+
+        # 1) Find optimal kick speed & catchability scores at current heading
+        kick_spd, striker_score, interceptor_score = self._best_kick_speed(state, passer)
 
         px0, px1, py0, py1 = self.passer_area
         target_x = clamp(px1 - 0.30, px0 + 0.35, px1 - 0.14)
@@ -347,41 +474,46 @@ class PasserStrategy:
         lead_offset = math.asin(clamp(v_perp / max(kick_spd, 1e-6), -0.6, 0.6))
         aim_err = wrap_angle(math.atan2(dy_t, dx_t) + lead_offset - passer.heading_rad)
 
-        in_safe_y = (py0 + POS_Y_MARGIN) <= passer.y_m <= (py1 - POS_Y_MARGIN)
-        if abs(aim_err) < 0.25 and lane_safe and in_safe_y:
+        # 2) Shrinking margins as hold_steps increases (prevents infinite stalling)
+        # decay goes from 0.0 -> 1.0 over MIN_HOLD_STEPS_FORCED (50 steps)
+        decay = clamp(self.state.hold_steps / max(MIN_HOLD_STEPS_FORCED, 1), 0.0, 1.0)
+
+        # Striker required score shrinks: 1.35 (comfortable margin) -> 0.95 (tight/forced pass)
+        min_striker_score = 1.35 - 0.40 * decay
+        # Interceptor allowed score grows: 0.70 (clearly beats interceptor) -> 1.2 (accepts contested pass)
+        max_interceptor_score = 0.70 + 0.5 * decay
+
+        pass_promising = (striker_score >= min_striker_score) and (interceptor_score <= max_interceptor_score)
+
+        if pass_promising:
             vy = -math.copysign(0.85, dy_t) if abs(dy_t) > 0.10 else 0.0
             vx = clamp(vx, 0.4, 1.8)
 
         vx, vy = guard_area(passer.x_m, passer.y_m, vx, vy, self.passer_area)
         turn = clamp(6.0 * aim_err, -MAX_TURN_SPEED, MAX_TURN_SPEED)
 
-        low_angle = abs(math.atan2(ty - passer.y_m, max(0.2, tx - passer.x_m))) <= MAX_PASS_ANGLE
-        aimed = abs(aim_err) <= 0.09
-        self.state.aligned_steps = self.state.aligned_steps + 1 if (has_ball and aimed and low_angle) else 0
-
-        near_right_edge = abs(target_x - passer.x_m) <= 0.6
-        ready = (
-            (self.state.aligned_steps >= MIN_ALIGNED_STEPS and low_angle and near_right_edge)
-            or (aimed and self.state.hold_steps >= MIN_HOLD_STEPS_AIMED)
-        )
-
-        if has_ball and ready and (lane_safe or self.state.hold_steps >= MIN_HOLD_STEPS_FORCED):
+        if has_ball and pass_promising:
             if self._kick_reaches_striker_area(passer, kick_spd, passer.heading_rad, tx=tx):
                 self.state.phase = "APPROACH"
                 self.state.aligned_steps = 0
                 self.state.hold_steps = 0
-                return RobotIntent(vx_mps=vx, vy_mps=vy, angular_velocity_rad_s=turn, dribbler=False, kick_speed_mps=kick_spd)
+                return RobotIntent(
+                    vx_mps=vx,
+                    vy_mps=vy,
+                    angular_velocity_rad_s=turn,
+                    dribbler=False,
+                    kick_speed_mps=kick_spd,
+                )
             self.state.aligned_steps = 0
 
         return RobotIntent(vx_mps=vx, vy_mps=vy, angular_velocity_rad_s=turn, dribbler=True, kick_speed_mps=0.0)
 
     def _decide_frame(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
-        pid = config.controlled_robot_ids[0]
-        passer = state.robots_blue.get(pid)
+        passer = state.robots_blue.get(PASSER_ID)
         ball = state.ball
         if passer is None or ball is None:
-            return {pid: self.last_intent}
+            return {PASSER_ID: self.last_intent}
 
         has_ball = check_has_ball(passer, ball)
         self._update_phase(passer, ball, has_ball)
@@ -391,7 +523,7 @@ class PasserStrategy:
             if self.state.phase == "APPROACH"
             else self._step_pass(state, passer, has_ball)
         )
-        return {pid: intent}
+        return {PASSER_ID: intent}
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         intents = self._decide_frame(state, config)
@@ -452,7 +584,7 @@ class StrikerStrategy:
 
         if (ball_speed > 0.70 and bvx > 0.35 and ball.x_m >= -1.6) or has_ball:
             self.pass_attempted = True
-        elif PASS_PLAN["target"] is not None and ball.x_m < PASSER_AREA[1] and ball_speed < 1.0:
+        elif ball.x_m < PASSER_AREA[1] and ball_speed < 1.0:
             self.pass_attempted = False
 
         if has_ball:
@@ -469,14 +601,49 @@ class StrikerStrategy:
         else:
             self.phase = "MOVE_TO_FREE_AREA"
 
+    def _best_free_spot(self, state: WorldState, striker, ball) -> tuple[float, float]:
+        x0, x1, y0, y1 = self.striker_area
+        interceptor = state.robots_yellow.get(INTERCEPTOR_ID)
+        goalie = state.robots_yellow.get(GOALIE_ID)
+
+        # Candidate grid inside striker area (stay clear of borders and goalie box)
+        xs = (x0 + 0.55, x0 + 1.05, x0 + 1.50)
+        ys = (-1.95, -1.20, -0.45, 0.45, 1.20, 1.95)
+
+        best_score = -1e9
+        best_spot = (x0 + 0.85, 0.0)
+
+        for cx in xs:
+            for cy in ys:
+                # 1. Passing-lane clearance from ball -> (cx, cy)
+                if interceptor is not None:
+                    lane_dist = seg_dist(interceptor.x_m, interceptor.y_m, ball.x_m, ball.y_m, cx, cy)
+                    robot_dist = math.hypot(interceptor.x_m - cx, interceptor.y_m - cy)
+                    # Heavy penalty if interceptor can block the lane or contest the catch
+                    if lane_dist < 0.45 or robot_dist < 0.50:
+                        continue
+                    score = 2.5 * min(lane_dist, 2.0) + 1.5 * min(robot_dist, 2.5)
+                else:
+                    score = 0.0
+
+                # 2. Avoid crowding the goalkeeper
+                if goalie is not None:
+                    score += 0.5 * min(math.hypot(goalie.x_m - cx, goalie.y_m - cy), 2.0)
+
+                # 3. Prefer spots closer to goal & low travel time for striker (hysteresis against jitter)
+                travel_dist = math.hypot(cx - striker.x_m, cy - striker.y_m)
+                goal_dist = math.hypot(GOAL_X - cx, 0.0 - cy)
+                score -= 0.45 * travel_dist
+                score -= 0.30 * goal_dist
+
+                if score > best_score:
+                    best_score = score
+                    best_spot = (cx, cy)
+
+        return best_spot
+
     def _step_move_to_free_area(self, state: WorldState, striker, ball) -> RobotIntent:
-        if PASS_PLAN["target"] is not None:
-            gx, gy = PASS_PLAN["target"]
-        else:
-            x0, x1, y0, y1 = self.striker_area
-            interceptor = state.robots_yellow.get(1)
-            gx = clamp(x0 + 0.75, x0 + 0.45, x1 - 0.45)
-            gy = ((y0 + 1.5) if interceptor.y_m >= 0.0 else (y1 - 1.5)) if interceptor is not None else 0.0
+        gx, gy = self._best_free_spot(state, striker, ball)
         return self._move_to_point(striker, gx, gy, ball.x_m, ball.y_m)
 
     def _step_approach(self, striker, ball) -> RobotIntent:
@@ -507,7 +674,7 @@ class StrikerStrategy:
         return self._move_to_point(striker, gx, gy, ball.x_m, ball.y_m)
 
     def _step_carry(self, state: WorldState, striker) -> RobotIntent:
-        goalie = state.robots_yellow.get(0)
+        goalie = state.robots_yellow.get(GOALIE_ID)
         if goalie is None:
             return RobotIntent()
 
@@ -536,7 +703,7 @@ class StrikerStrategy:
         )
 
     def _step_turning(self, state: WorldState, striker) -> RobotIntent:
-        goalie = state.robots_yellow.get(0)
+        goalie = state.robots_yellow.get(GOALIE_ID)
         if goalie is not None:
             self.aim_y = -AIM_POST_Y if goalie.y_m > striker.y_m * 0.3 else AIM_POST_Y
 
@@ -563,24 +730,23 @@ class StrikerStrategy:
 
     def _decide_frame(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
-        sid = config.controlled_robot_ids[0]
-        striker = state.robots_blue.get(sid)
+        striker = state.robots_blue.get(STRIKER_ID)
         ball = state.ball
         if striker is None or ball is None or ball.velocity_source == VelocitySource.UNAVAILABLE:
-            return {sid: self.last_intent}
+            return {STRIKER_ID: self.last_intent}
 
         has_ball = check_has_ball(striker, ball)
         self._update_phase(ball, has_ball)
 
         phase_actions = {
             "MOVE_TO_FREE_AREA": lambda: self._step_move_to_free_area(state, striker, ball),
-            "APPROACH": lambda: self._step_approach(striker, ball),
             "POSITION_TO_CATCH": lambda: self._step_position_to_catch(striker, ball),
+            "APPROACH": lambda: self._step_approach(striker, ball),
             "CARRY": lambda: self._step_carry(state, striker),
             "TURNING": lambda: self._step_turning(state, striker),
             "SHOOTING": self._step_shooting,
         }
-        return {sid: phase_actions[self.phase]()}
+        return {STRIKER_ID: phase_actions[self.phase]()}
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         intents = self._decide_frame(state, config)
