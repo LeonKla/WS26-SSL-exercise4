@@ -1,7 +1,9 @@
 from dataclasses import dataclass, replace
 from typing import Mapping
+import math
 
 from ssl_strategy_api import RobotIntent, TeamConfig, VelocitySource, WorldState
+from ssl_strategy_api.helpers import ROBOT_RADIUS_M
 from ssl_strategy_api.helpers.state_filter import WorldStateFilter
 
 TEAM_NAME = "Gradient Defenders"
@@ -28,6 +30,8 @@ CATCH_STANDOFF = 0.11
 MIN_ALIGNED_STEPS = 6
 MIN_HOLD_STEPS_AIMED = 35
 MIN_HOLD_STEPS_FORCED = 200
+STRIKER_MIN_SHOT_SCORE = 1.25       # Initial required t_goalie / t_ball margin
+STRIKER_FORCED_HOLD_STEPS = 200      # Steps before relaxing shot threshold to avoid stalling
 
 BALL_REACH_BEHIND_LINE = 0.12
 AIM_POST_Y = 0.42
@@ -131,8 +135,6 @@ def _limit_axis_velocity(
     return cmd_vel
 
 
-import math
-
 
 def pass_catch_score(
     passer,
@@ -202,6 +204,84 @@ def pass_catch_score(
             best_score = score
 
     return best_score
+
+def goal_shot_score(
+    striker,
+    goalie,
+    kick_speed: float,
+    cand_heading = None,
+    latency_s: float = 0.03,
+) -> float:
+    """Return max(t_goalie / t_ball) along the kick trajectory.
+
+    Score semantics (mirrors pass_catch_score from the shooter's perspective):
+      - > 1.0 : Ball crosses the goal line BEFORE the goalie can reach the block point
+                (e.g. 1.5 = goalie needs 50% more time than the ball takes)
+      - == 1.0: Goalie arrives at the exact instant the ball crosses the goal line (50/50)
+      - < 1.0 : Goalie arrives early enough to block the shot (0.0 if shot misses goal / stops short)
+    """
+    if striker is None or goalie is None or kick_speed <= 0.0:
+        return 0.0
+
+    heading = cand_heading if cand_heading is not None else striker.heading_rad
+    vx0 = (striker.vx_mps or 0.0) + kick_speed * math.cos(heading)
+    vy0 = (striker.vy_mps or 0.0) + kick_speed * math.sin(heading)
+    v0 = math.hypot(vx0, vy0)
+    if v0 <= 0.2 or vx0 <= 0.1:
+        return 0.0
+
+    ux, uy = vx0 / v0, vy0 / v0
+    d_goal = (4.5 - striker.x_m) / ux
+
+    # Check if shot stays inside the goal posts (with small safety margin for ball radius)
+    y_goal = striker.y_m + uy * d_goal
+    if abs(y_goal) >= 0.45:
+        return 0.0
+
+    # Exact ball travel time to goal line under constant deceleration: d = v0*t - 0.5*a*t^2
+    disc = max(0.0, v0 * v0 - 2.0 * BALL_DECELERATION * d_goal)
+    t_ball = (v0 - math.sqrt(disc)) / BALL_DECELERATION
+    if t_ball <= 0.0:
+        return 0.0
+
+    if goalie is None:
+        return 3.0  # Open goal
+
+    # 2. Closest point on the shot ray inside the field where the goalie can intercept
+    # Project goalie onto the shot ray, clamped between striker and goal line
+    gx_rel = goalie.x_m - striker.x_m
+    gy_rel = goalie.y_m - striker.y_m
+    d_proj = max(0.0, min(d_goal, gx_rel * ux + gy_rel * uy))
+
+    block_x = striker.x_m + ux * d_proj
+    block_y = striker.y_m + uy * d_proj
+
+    # Ball time to reach the goalie's interception point
+    disc_block = max(0.0, v0 * v0 - 2.0 * BALL_DECELERATION * d_proj)
+    t_ball_block = (v0 - math.sqrt(disc_block)) / BALL_DECELERATION
+    if t_ball_block <= 0.0:
+        return 0.0
+
+    # 3. Goalie travel time to block point (includes latency, acceleration ramp, and current velocity)
+    t_ramp = ROBOT_MAX_SPEED / ROBOT_ACCELERATION
+    d_ramp = 0.5 * ROBOT_ACCELERATION * t_ramp * t_ramp
+
+    rx, ry = block_x - goalie.x_m, block_y - goalie.y_m
+    raw_dist = math.hypot(rx, ry)
+    dist = max(0.0, raw_dist - ROBOT_RADIUS_M)
+    if dist == 0.0:
+        return 0.0  # Goalie is already blocking the shot line
+
+    # Account for goalie's existing momentum toward the block point
+    v_along = ((goalie.vx_mps or 0.0) * rx + (goalie.vy_mps or 0.0) * ry) / raw_dist
+    effective_dist = max(0.0, dist - max(0.0, v_along) * 0.15)
+
+    if effective_dist <= d_ramp:
+        t_goalie = latency_s + math.sqrt(2.0 * effective_dist / ROBOT_ACCELERATION)
+    else:
+        t_goalie = latency_s + t_ramp + (effective_dist - d_ramp) / ROBOT_MAX_SPEED
+
+    return t_goalie / t_ball_block
 
 
 def brake_inside_area(
@@ -589,18 +669,15 @@ class StrikerStrategy:
             self.pass_attempted = False
 
         if has_ball:
-            if self.steady_steps >= 2:
-                self.phase = "SHOOTING"
-            elif self.distance_reposition < 0.4:
-                self.phase = "TURNING"
-            else:
-                self.phase = "CARRY"
-        elif ball_in_area:
-            self.phase = "APPROACH"
-        elif self.pass_attempted:
-            self.phase = "POSITION_TO_CATCH"
+            self.phase = "ATTACK_AND_SHOOT"
         else:
-            self.phase = "MOVE_TO_FREE_AREA"
+            self.hold_steps = 0
+            if ball_in_area and ball.vx_mps < 0.75:
+                self.phase = "APPROACH"
+            elif self.pass_attempted:
+                self.phase = "POSITION_TO_CATCH"
+            else:
+                self.phase = "MOVE_TO_FREE_AREA"
 
     def _best_free_spot(self, state: WorldState, striker, ball) -> tuple[float, float]:
         x0, x1, y0, y1 = self.striker_area
@@ -861,6 +938,110 @@ class StrikerStrategy:
             dribbler=False,
         )
 
+    def _best_goal_aim(self, striker, goalie) -> float:
+        """Scan candidate y-positions across the goal mouth and return the aim_y with highest goal_shot_score."""
+        if goalie is None:
+            return 0.0
+
+        best_y = -AIM_POST_Y if goalie.y_m >= 0.0 else AIM_POST_Y
+        best_score = -1.0
+
+        # Evaluate 9 targets across [-0.40, +0.40] m using virtual headings
+        for i in range(-4, 5):
+            cand_y = i * 0.10
+            dx = GOAL_X - striker.x_m
+            dy = cand_y - striker.y_m
+            dist = max(math.hypot(dx, dy), 1e-6)
+            ux, uy = dx / dist, dy / dist
+
+            # Compensate heading for striker's current velocity so resultant shot hits cand_y
+            v_perp = (striker.vx_mps or 0.0) * uy - (striker.vy_mps or 0.0) * ux
+            lead = math.asin(clamp(v_perp / STRIKER_KICK_SPEED, -0.55, 0.55))
+            cand_heading = wrap_angle(math.atan2(dy, dx) - lead)
+
+            # Temporarily evaluate goal_shot_score at cand_heading
+            score = goal_shot_score(striker, goalie, STRIKER_KICK_SPEED, cand_heading)
+
+            if score > best_score:
+                best_score = score
+                best_y = cand_y
+
+        return best_y
+
+    def _step_attack_and_shoot(self, state: WorldState, striker) -> RobotIntent:
+        """Drive into shooting range while strafing away from goalie/interceptor, aim with lead, and shoot on the move."""
+        self.hold_steps += 1
+        goalie = state.robots_yellow.get(0)
+        interceptor = state.robots_yellow.get(1)
+        x0, x1, y0, y1 = self.striker_area
+
+        # 1. Pick optimal target corner based on live goalie kinematics
+        self.aim_y = self._best_goal_aim(striker, goalie)
+
+        # 2. Continuous movement: advance to x ≈ 2.95 m and strafe toward the open side to stretch the goalie
+        target_x = clamp(x1 - 0.55, x0 + 0.60, x1 - 0.35)
+        target_y = clamp(self.aim_y * 2.2, y0 + 0.65, y1 - 0.65)
+
+        dx, dy = target_x - striker.x_m, target_y - striker.y_m
+        dist = math.hypot(dx, dy)
+        if dist < 0.05:
+            vx, vy = 0.0, 0.0
+        else:
+            # Keep smooth, predictable speed (<= 1.6 m/s) so shot lead compensation remains accurate
+            spd = clamp(3.2 * dist, 0.35, 1.6)
+            vx, vy = spd * dx / dist, spd * dy / dist
+
+        vx, vy = brake_inside_area(striker, vx, vy, self.striker_area)
+
+        # 3. Velocity-compensated heading toward (GOAL_X, aim_y)
+        dx_g, dy_g = GOAL_X - striker.x_m, self.aim_y - striker.y_m
+        dist_g = max(math.hypot(dx_g, dy_g), 1e-6)
+        ux, uy = dx_g / dist_g, dy_g / dist_g
+
+        v_perp = (striker.vx_mps or 0.0) * uy - (striker.vy_mps or 0.0) * ux
+        lead_offset = math.asin(clamp(v_perp / STRIKER_KICK_SPEED, -0.55, 0.55))
+        desired_heading = wrap_angle(math.atan2(dy_g, dx_g) - lead_offset)
+
+        # If interceptor is dangerously close (< 0.75 m) and we're still far back (x < 2.2), briefly shield first
+        if (
+                interceptor is not None
+                and striker.x_m < 2.2
+                and math.hypot(interceptor.x_m - striker.x_m, interceptor.y_m - striker.y_m) < 0.75
+        ):
+            desired_heading = self._shield_heading(striker, interceptor, desired_heading)
+
+        angle_err = wrap_angle(desired_heading - striker.heading_rad)
+        # Cap angular speed at 3.5 rad/s while dribbling so centrifugal force doesn't lose the ball
+        turn = clamp(7.5 * angle_err, -3.5, 3.5)
+
+        # 4. Evaluate actual shot score at the striker's CURRENT heading + velocity
+        live_shot_score = goal_shot_score(striker, goalie, STRIKER_KICK_SPEED)
+
+        # Shrinking threshold: starts at 1.25 (clear beat on goalie), relaxes to 0.90 over 45 steps
+        decay = clamp(self.hold_steps / STRIKER_FORCED_HOLD_STEPS, 0.0, 1.0)
+        required_score = STRIKER_MIN_SHOT_SCORE - 0.35 * decay
+
+        aligned = abs(angle_err) <= 0.08
+        in_range = striker.x_m >= (x0 + 0.50)
+
+        if aligned and in_range and live_shot_score >= required_score:
+            self.hold_steps = 0
+            return RobotIntent(
+                vx_mps=vx,
+                vy_mps=vy,
+                angular_velocity_rad_s=0,
+                dribbler=False,
+                kick_speed_mps=STRIKER_KICK_SPEED,
+            )
+
+        return RobotIntent(
+            vx_mps=vx,
+            vy_mps=vy,
+            angular_velocity_rad_s=turn,
+            dribbler=True,
+            kick_speed_mps=0.0,
+        )
+
     def _decide_frame(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
         striker = state.robots_blue.get(STRIKER_ID)
@@ -875,9 +1056,7 @@ class StrikerStrategy:
             "MOVE_TO_FREE_AREA": lambda: self._step_move_to_free_area(state, striker, ball),
             "POSITION_TO_CATCH": lambda: self._step_position_to_catch(striker, ball),
             "APPROACH": lambda: self._step_approach(striker, ball),
-            "CARRY": lambda: self._step_carry(state, striker),
-            "TURNING": lambda: self._step_turning(state, striker),
-            "SHOOTING": self._step_shooting,
+            "ATTACK_AND_SHOOT": lambda: self._step_attack_and_shoot(state, striker)
         }
         return {STRIKER_ID: phase_actions[self.phase]()}
 
