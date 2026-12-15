@@ -178,7 +178,7 @@ GK_MIN_OFFSET_FROM_GOAL_M = 0.16  # x <= 4.34 m -> never clips goalposts at (4.5
 GK_MAX_ADVANCE_FROM_GOAL_M = 0.78 # x >= 3.72 m -> 22 cm inside x = 3.50 (0 Out-of-Area!)
 GK_STANDBY_OFFSET_M = 0.22        # x = 4.28 m when ball is still in left half
 GK_MIN_BALL_STANDOFF_M = 0.55     # base reaction cushion against stationary striker (m)
-GK_CHARGE_STANDOFF_GAIN = 0.32    # extra retreat cushion per m/s of charging striker speed!
+GK_CHARGE_STANDOFF_GAIN = 0.0     # was 0.32; striker velocity is a raw two-frame estimate in grSim and jumps by ~0.8 m/s at 10 mm noise
 GK_MAX_Y_OUT_M = 1.05             # max lateral reach when stepped out in front of goalposts
 
 # Shot, sweep & striker-reading thresholds
@@ -385,8 +385,9 @@ class GoalkeeperStrategy:
         self.reset()
 
     def reset(self, seed=None) -> None:
-        self.world_state_filter.reset()
-        pass
+        # last world-frame velocity command, repeated when we or the ball are missing from a noisy frame
+        self.last_velocity_command_x = 0.0
+        self.last_velocity_command_y = 0.0
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
@@ -402,7 +403,9 @@ class GoalkeeperStrategy:
         robot = robots.get(robot_id)
         ball = state.ball
         if robot is None or ball is None:
-            return {robot_id: RobotIntent()}
+            # a missing frame must not stop the goalie in the middle of a save: repeat the last command
+            return {robot_id: RobotIntent(vx_mps=self.last_velocity_command_x,
+                                          vy_mps=self.last_velocity_command_y)}
 
         def_dir = -config.attack_direction_x  # +1 for Yellow (right goal), -1 for Blue
         goal_x = state.field.length_m / 2.0
@@ -575,6 +578,8 @@ class GoalkeeperStrategy:
             else 0.0
         )
 
+        self.last_velocity_command_x = vx_world
+        self.last_velocity_command_y = vy_world
         return {
             robot_id: RobotIntent(
                 vx_mps=vx_world,
