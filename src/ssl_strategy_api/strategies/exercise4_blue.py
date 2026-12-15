@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Mapping
 
@@ -31,7 +31,7 @@ MAX_PASS_SPEED = 4.6
 INTERCEPTOR_MIN_X = -1.5
 INTERCEPTOR_MAX_X = 1.5
 
-MIN_ALIGNED_STEPS = 1 # must be at least 6 to avoid shooting while still turning
+MIN_ALIGNED_STEPS = 6 # must be at least 6 to avoid shooting while still turning
 MIN_HOLD_STEPS_AIMED = 35 #onces aimed and after holding the ball for this many steps, shoot even if not aligned with striker
 MIN_HOLD_STEPS_FORCED = 50 #doesnt wait for alignment, just shoots after this many steps of holding the ball
 
@@ -44,7 +44,7 @@ GOAL_HALF_WIDTH = 0.45
 STRIKER_KICK_SPEED = 5.0
 STRIKER_AIM_TOL = 0.10
 STRIKER_AIM_STEPS = 4
-goal_x = 4.5
+SIDE_SWITCH_MARGIN = 0.20   # m, the interceptor must be this far on the other side of the striker before the pass side changes
 
 # Shared pass plan: the passer writes its target point, the striker reads it and waits there.
 # Passer and striker are created from this same module, so both see this one dict.
@@ -182,10 +182,14 @@ class PasserStrategy:
         self.max_pass_speed = max_pass_speed
         self.state = ExecState()
         self.world_state_filter = WorldStateFilter()
+        self.last_intent = RobotIntent()   # repeated (without kick) when we or the ball are missing from a frame
+        self.pass_side_ty = None           # y of the chosen pass side, kept until the interceptor clearly switches sides
 
     def reset(self, seed=None) -> None:
         self.state.reset()
         self.world_state_filter.reset()
+        self.last_intent = RobotIntent()
+        self.pass_side_ty = None
 
     def _compute_pass_speed(
         self, state: WorldState, passer, tx: float, ty: float
@@ -270,9 +274,17 @@ class PasserStrategy:
         ball = state.ball
         interceptor = state.robots_yellow.get(1)
 
-        if interceptor is not None and striker is not None:
-            # Interceptor below striker -> shoot above (+y); interceptor above -> shoot below (-y)
-            ty = max_ty if interceptor.y_m < striker.y_m else min_ty
+        interceptor_offset_y = (
+            interceptor.y_m - striker.y_m if interceptor is not None and striker is not None else None
+        )
+        if interceptor_offset_y is not None and (
+            self.pass_side_ty is None or abs(interceptor_offset_y) > SIDE_SWITCH_MARGIN
+        ):
+            # Interceptor below striker -> pass above (+y); interceptor above -> pass below (-y)
+            ty = max_ty if interceptor_offset_y < 0.0 else min_ty
+        elif self.pass_side_ty is not None:
+            # interceptor missing or close to the striker's y: noise would flip the side every frame, keep it
+            ty = self.pass_side_ty
         elif interceptor is not None:
             ty = min_ty if interceptor.y_m >= 0.0 else max_ty
         else:
@@ -280,6 +292,8 @@ class PasserStrategy:
 
         ty = clamp(ty, min_ty, max_ty)
 
+        self.pass_side_ty = ty
+        
         start_x = (
             ball.x_m
             if ball is not None
@@ -296,13 +310,20 @@ class PasserStrategy:
         return tx, ty, clearance >= 0.50
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        intents = self._decide_frame(state, config)
+        robot_id = config.controlled_robot_ids[0]
+        # remember the last command without a kick, for frames in which we or the ball are missing
+        self.last_intent = replace(intents[robot_id], kick_speed_mps=0.0)
+        return intents
+
+    def _decide_frame(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
         pid = config.controlled_robot_ids[0]
         passer = state.robots_blue.get(pid)
         ball = state.ball
         if passer is None or ball is None:
-            self.reset()
-            return {pid: RobotIntent()}
+            # missing frame: keep the pass procedure and the filter history, repeat the last command
+            return {pid: self.last_intent}
 
         if self.state.prev_ball is not None:
             if (
@@ -460,6 +481,7 @@ class StrikerStrategy:
         self.distance_reposition = 1.0
         self.aim_y = 0.0
         self.world_state_filter = WorldStateFilter()
+        self.last_intent = RobotIntent()   # repeated (without kick) when we or the ball are missing from a frame
 
     def reset(self, seed=None) -> None:
         self.aim_steps = 0
@@ -469,6 +491,7 @@ class StrikerStrategy:
         self.distance_reposition = 1.0
         self.aim_y = 0.0
         self.world_state_filter.reset()
+        self.last_intent = RobotIntent()
 
     def _move_to_point(
         self,
@@ -508,14 +531,21 @@ class StrikerStrategy:
         )
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
+        intents = self._decide_frame(state, config)
+        robot_id = config.controlled_robot_ids[0]
+        # remember the last command without a kick, for frames in which we or the ball are missing
+        self.last_intent = replace(intents[robot_id], kick_speed_mps=0.0)
+        return intents
+
+    def _decide_frame(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
         sid = config.controlled_robot_ids[0]
         striker = state.robots_blue.get(sid)
         b = state.ball
         if striker is None or b is None or b.velocity_source == VelocitySource.UNAVAILABLE:
-            self.reset()
-            return {sid: RobotIntent()}
-
+            # missing frame: keep the striker's phase and the filter history, repeat the last command
+            return {sid: self.last_intent}
+        
         x0, x1, y0, y1 = self.striker_area
         ball_speed = math.hypot(b.vx_mps, b.vy_mps)
         reach = BALL_REACH_BEHIND_LINE
@@ -599,7 +629,7 @@ class StrikerStrategy:
                 return {sid: RobotIntent()}
             dx_reposition = 3 - striker.x_m
             dy_reposition = 0 - striker.y_m
-            dx_goal = goal_x - striker.x_m
+            dx_goal = GOAL_X - striker.x_m
             dy_goal = 0 - striker.y_m
             self.distance_reposition = (dx_reposition * dx_reposition + dy_reposition * dy_reposition) ** 0.5 # calc the euclidian distance to the shooting position
             speed_reposition = min(2.0, max(0.3, 4.0 * self.distance_reposition))
