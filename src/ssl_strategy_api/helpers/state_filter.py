@@ -91,7 +91,7 @@ class _BallKF:
 
 @dataclass
 class _RobotKF:
-    """2D pose + velocity + heading rate Kalman filter: state = [x, y, vx, vy, heading, omega]."""
+    """2D pose + velocity + heading rate Kalman filter: state = [x, y, vx, vy, heading]."""
 
     x: np.ndarray  # state vector 
     P: np.ndarray  # covariance matrix (uncertainty of x)
@@ -104,9 +104,9 @@ class _RobotKF:
                vx_mps: float = 0.0, vy_mps: float = 0.0,
                ts: float | None = None, frame: int = 0) -> "_RobotKF":
         state = np.array([
-            x_m, y_m, vx_mps, vy_mps, _wrap_angle(heading_rad)
+            x_m, y_m, vx_mps, vy_mps, _wrap_angle(heading_rad), 0.0
         ], dtype=float)
-        cov = np.diag([0.02, 0.02, 1.0, 1.0, 0.05])
+        cov = np.diag([0.02, 0.02, 1.0, 1.0, 0.05, 1.0])
         return cls(x=state, P=cov, last_ts=ts, last_frame=frame, missed_frames=0)
 
     def predict(self, dt: float, frame: int, ts: float | None = None) -> None:
@@ -114,18 +114,19 @@ class _RobotKF:
         #constant velocity but still need constant turning?
         # pos += vel * dt,
         F = np.array([
-            [1.0, 0.0, dt,  0.0, 0.0],
-            [0.0, 1.0, 0.0, dt,  0.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0],
+            [1, 0, dt, 0, 0, 0],
+            [0, 1, 0, dt, 0, 0],
+            [0, 0, 1,  0, 0, 0],
+            [0, 0, 0,  1, 0, 0],
+            [0, 0, 0,  0, 1, dt],   # heading += omega*dt
+            [0, 0, 0,  0, 0, 1],    # omega constant
         ], dtype=float)
 
         q_pos = 1e-4
         q_vel = 2.5 * dt
         q_ang = 1e-4
         # prediction noise covariance (5,5)
-        Q = np.diag([q_pos, q_pos, q_vel, q_vel, q_ang])
+        Q = np.diag([q_pos, q_pos, q_vel, q_vel, q_ang, 20.0 * dt])
 
         #predict next state mean
         self.x = F @ self.x
@@ -139,9 +140,9 @@ class _RobotKF:
     def update(self, z_x: float, z_y: float, z_heading: float) -> None:
         # Measurement extract [x,y, heading]
         H = np.array([
-            [1.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         ], dtype=float)
 
         # measurement noise covariance
@@ -164,7 +165,7 @@ class _RobotKF:
         self.x[4] = _wrap_angle(self.x[4])
 
         #identity matrix
-        I = np.eye(5)
+        I = np.eye(6)
         #updated state covarance
         self.P = (I - K @ H) @ self.P
         self.missed_frames = 0
@@ -260,7 +261,7 @@ class WorldStateFilter:
 
         # Advance filters for robots present in this frame
         for robot_id, robot in robots.items():
-            print(robot)
+            #print(robot)
             key = (team, robot_id)
             kf = self._robot_kfs.get(key)
 
@@ -284,7 +285,7 @@ class WorldStateFilter:
                     kf.predict(dt, self._frame, ts=ts)
                     kf.update(robot.x_m, robot.y_m, robot.heading_rad)
 
-            x_now, y_now, vx_mps, vy_mps, heading_now = kf.x
+            x_now, y_now, vx_mps, vy_mps, heading_now, omega = kf.x
             changes: dict[str, object] = {
                 "x_m": float(x_now),
                 "y_m": float(y_now),
@@ -292,7 +293,7 @@ class WorldStateFilter:
                 "vy_mps": float(vy_mps),
                 "heading_rad": float(_wrap_angle(heading_now)),
             }
-            print('changes',changes)
+            #print('changes',changes)
 
             if (
                 getattr(robot, "velocity_source", None) == VelocitySource.UNAVAILABLE
