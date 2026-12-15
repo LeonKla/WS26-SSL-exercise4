@@ -1,26 +1,94 @@
-"""Plot trial or summary CSVs produced by run_tests.py into presentation-ready PNG charts.
+"""Plot CSV test results from ``run_tests.py`` into presentation-ready PNG charts.
 
-Supports:
-  - Both <tag>_summary.csv AND <tag>_trials.csv files (trials are aggregated automatically!)
-  - Comparing 1 to 8+ runs in the same chart (clean multi-series bars, non-overlapping labels,
-    distinct OAT curve markers, and top legends that never cover 100% bars)
-  - Custom legend names via Label=path/to/file.csv or --labels "Name 1" "Name 2" ...
-  - Filtering by --role / --scenario and choosing --metric success or --metric sub
+================================================================================
+QUICK OVERVIEW
+================================================================================
 
-Examples:
-  # Single run (works with either _summary.csv or _trials.csv):
-  python -m ssl_strategy_api.tests.plot_results runs/goalie_v0_summary.csv
+1. Prerequisites
+   Run inside ``grsim_venv`` (requires matplotlib):
+       python -m pip install matplotlib
 
-  # Compare 5-6 runs in one plot using clean custom labels:
-  python -m ssl_strategy_api.tests.plot_results \
-    "Ex3 Raw=runs/g_raw_summary.csv" \
-    "Ball Filter=runs/g_bfilter_summary.csv" \
-    "Repeat Cmd=runs/g_repeat_summary.csv" \
-    "No Standoff=runs/g_nostandoff_summary.csv" \
-    "Kalman Full=runs/g_kalman_summary.csv"
+2. How data gets into the plotter
+   Every test run via ``ssl_strategy_api.tests.run_tests`` creates two CSV files
+   in ``runs/`` (unless ``--no-csv`` was passed):
+     - ``runs/<tag>_summary.csv`` : pre-aggregated success rates per scenario & noise profile
+     - ``runs/<tag>_trials.csv``  : raw per-episode rows (also auto-aggregated if passed directly!)
 
-  # Plot sub-metric (e.g. Goalie ball-touch %, Striker pass-catch %, Interceptor possession %):
-  python -m ssl_strategy_api.tests.plot_results runs/*_summary.csv --metric sub
+   TIP: Always give meaningful runs a short ``--tag`` (e.g. ``--tag gk_ex3`` or
+   ``--tag int_ppo_v1``). That tag becomes both the filename and the default legend
+   label in the plots. For quick debug/watch runs that you do not want to save,
+   add ``--no-csv``.
+
+3. Accepted inputs
+   You can pass any mix of:
+     - One or more ``*_summary.csv`` files
+     - One or more ``*_trials.csv`` files
+     - A folder path (e.g. ``runs/`` -> prefers ``*_summary.csv`` and skips duplicate trials)
+     - Glob patterns (e.g. ``runs/gk_*_summary.csv``)
+     - Inline legend overrides using ``"Legend Name=path/to/file.csv"``
+
+4. Generated PNG charts (saved to ``runs/plots/`` by default)
+   For every matching ``(role, scenario)`` pair found in the input CSVs:
+     - ``<role>_<scenario>_tiers.png``  : grouped bar chart across ``tier0 .. tier4``
+     - ``<role>_<scenario>_stress.png`` : grouped bar chart across ``tier0, stress_low/med/max``
+     - ``<role>_<scenario>_oat.png``    : 2x2 line plots for the 4 linear 6-point OAT sweeps
+                                          (position mm, heading deg, robot vanish, ball vanish)
+     - ``<role>_overview_tiers.png``    : all scenarios of a role side-by-side in one slide image
+                                          (generated when >= 2 scenarios exist for that role)
+
+   When passing ``--metric sub``, filenames get a ``_sub`` suffix and plot the
+   role's secondary metric instead of overall success:
+     - Goalie      : ball-touch / active deflection rate (%)
+     - Interceptor : official interception possession rate (%)
+     - Passer      : pass received by Striker rate (%)
+     - Striker     : pass reception rate (%)
+
+5. Useful CLI options
+   --labels "A" "B" ... : Alternative way to set legend labels in input file order
+   --role <roles>       : Filter to specific role(s), e.g. ``--role goalie`` or ``--role goalie,striker``
+   --scenario <names>   : Filter to specific scenario(s), e.g. ``--scenario direct,vs_striker``
+   --metric success|sub : Choose main success rate (default) or sub-metric rate
+   --out-dir <path>     : Target directory for PNG charts (default: ``runs/plots``)
+
+================================================================================
+EXAMPLES
+================================================================================
+
+# 1. Plot a single run (works with either _summary.csv or _trials.csv):
+python -m ssl_strategy_api.tests.plot_results runs/gk_v0_summary.csv
+python -m ssl_strategy_api.tests.plot_results runs/gk_v0_trials.csv
+
+# 2. Compare 2 runs (e.g. Before vs. After filter) in one plot:
+python -m ssl_strategy_api.tests.plot_results \
+  "Before (Ex3)=runs/gk_ex3_summary.csv" \
+  "After (Filtered)=runs/gk_filtered_summary.csv"
+
+# 3. Compare 5-6 iterations together in the same chart (bars & OAT curves adjust automatically):
+python -m ssl_strategy_api.tests.plot_results \
+  "1. Ex3 Raw=runs/gk_raw_summary.csv" \
+  "2. Ball Filter=runs/gk_bfilter_summary.csv" \
+  "3. Repeat Cmd=runs/gk_repeat_summary.csv" \
+  "4. No Standoff=runs/gk_nostandoff_summary.csv" \
+  "5. Robot Filter=runs/gk_rfilter_summary.csv" \
+  "6. Final=runs/gk_final_summary.csv"
+
+# 4. Compare using --labels instead of inline "Label=path" syntax:
+python -m ssl_strategy_api.tests.plot_results \
+  runs/int_rulebased_summary.csv \
+  runs/int_ppo_v1_summary.csv \
+  runs/int_ppo_v2_summary.csv \
+  --labels "Rule-Based" "PPO v1" "PPO v2" \
+  --role interceptor
+
+# 5. Plot everything in runs/ but only for one scenario and save to a custom folder:
+python -m ssl_strategy_api.tests.plot_results runs/ \
+  --role goalie --scenario vs_striker --out-dir runs/plots_vs_striker
+
+# 6. Plot the secondary metric (e.g. Goalie ball-touch % or Striker pass-catch %):
+python -m ssl_strategy_api.tests.plot_results \
+  "Raw=runs/gk_raw_summary.csv" \
+  "Final=runs/gk_final_summary.csv" \
+  --metric sub
 """
 
 import argparse
