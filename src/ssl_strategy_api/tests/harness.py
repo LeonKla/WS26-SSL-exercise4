@@ -324,11 +324,14 @@ def run_single_episode(
     """Execute one episode in grSim and return its TrialResult."""
     rng = random.Random(f"{scenario.role}:{scenario.name}:{seed}")
 
-    # Clear shared Blue module state before building/resetting the episode
-    exercise4_blue.PASS_PLAN["target"] = None
+    # Clear optional shared Blue module state if present in exercise4_blue
+    pass_plan = getattr(exercise4_blue, "PASS_PLAN", None)
+    if isinstance(pass_plan, dict):
+        pass_plan["target"] = None
 
     setup = scenario.build_episode(rng, factories, connection)
-    exercise4_blue.PASS_PLAN["target"] = setup.pass_plan_target
+    if isinstance(pass_plan, dict):
+        pass_plan["target"] = setup.pass_plan_target
 
     noise = profile.make_noise(seed)
     noise.reset()
@@ -338,7 +341,8 @@ def run_single_episode(
         if reset_fn is not None:
             reset_fn(seed=seed)
     # Restore initial pass plan if a strategy reset cleared or touched anything
-    exercise4_blue.PASS_PLAN["target"] = setup.pass_plan_target
+    if isinstance(pass_plan, dict):
+        pass_plan["target"] = setup.pass_plan_target
 
     initial_state, start_time = _settle_layout(connection, setup.robots, setup.ball)
     # Prime the noisy velocity estimator on the settled pre-start frame

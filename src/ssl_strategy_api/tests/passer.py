@@ -56,7 +56,8 @@ class _DummyPassPlanReceiver:
         if robot is None:
             return {rid: RobotIntent()}
 
-        planned = exercise4_blue.PASS_PLAN.get("target")
+        pass_plan = getattr(exercise4_blue, "PASS_PLAN", None)
+        planned = pass_plan.get("target") if isinstance(pass_plan, dict) else None
         gx, gy = planned if planned is not None else (self.fallback_x, self.fallback_y)
         gx = max(1.75, min(3.25, gx))
         gy = max(-2.65, min(2.65, gy))

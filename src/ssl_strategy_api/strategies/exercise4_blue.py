@@ -621,6 +621,7 @@ class StrikerStrategy:
         self.pass_attempted = False
         self.phase = "MOVE_TO_FREE_AREA"
         self.steady_steps = 0
+        self.hold_steps = 0
         self.distance_reposition = 1.0
         self.aim_y = 0.0
         self.world_state_filter = WorldStateFilter()
@@ -630,6 +631,7 @@ class StrikerStrategy:
         self.phase = "MOVE_TO_FREE_AREA"
         self.pass_attempted = False
         self.steady_steps = 0
+        self.hold_steps = 0
         self.distance_reposition = 1.0
         self.aim_y = 0.0
         self.world_state_filter.reset()
