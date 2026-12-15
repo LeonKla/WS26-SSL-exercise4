@@ -105,6 +105,7 @@ class InterceptorStrategy:
         self.world_state_filter.reset()
         self.ball_moving_frames = 0   # frames in a row in which the ball rolled towards the striker side
         self.last_target = None       # kept for frames without ball information
+        self.last_intent = RobotIntent()  # repeated when we are missing from a frame
 
     def decide(self, state: WorldState, config: TeamConfig) -> Mapping[int, RobotIntent]:
         state = self.world_state_filter.update(state)
@@ -113,7 +114,8 @@ class InterceptorStrategy:
         robot_id = config.controlled_robot_ids[0]
         robot = state.robots_yellow.get(robot_id)
         if robot is None:
-            return {}   # we are missing from this frame
+            # we are missing from this frame: repeat the last command instead of sending none
+            return {robot_id: self.last_intent}
 
         ball = state.ball
         if ball is None or ball.vx_mps is None:
@@ -133,8 +135,9 @@ class InterceptorStrategy:
         velocity_x, velocity_y = avoid_crashes(robot, velocity_x, velocity_y, other_robots)
         velocity_x, velocity_y = keep_inside_area(robot, velocity_x, velocity_y)   # always last
         turn_speed = turn_towards(robot, *look_at)
-        return {robot_id: RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y,
-                                      angular_velocity_rad_s=turn_speed, dribbler=True)}
+        self.last_intent = RobotIntent(vx_mps=velocity_x, vy_mps=velocity_y,
+                                       angular_velocity_rad_s=turn_speed, dribbler=True)
+        return {robot_id: self.last_intent}
 
     def choose_target(self, ball, robot, blue_robots):
         """Pick the target point. The first phase that applies wins."""
