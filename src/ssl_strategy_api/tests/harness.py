@@ -471,9 +471,11 @@ def run_single_episode(
 class CsvResultLogger:
     """Incremental trial CSV writer and end-of-run summary aggregator."""
 
-    def __init__(self, output_dir: Path, tag: str) -> None:
+    def __init__(self, output_dir: Path, tag: str, enabled: bool = True) -> None:
         self.output_dir = output_dir
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = enabled
+        if self.enabled:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
         self.tag = tag
         self.trials_path = self.output_dir / f"{tag}_trials.csv"
         self.summary_path = self.output_dir / f"{tag}_summary.csv"
@@ -482,6 +484,8 @@ class CsvResultLogger:
 
     def append(self, trial: TrialResult) -> None:
         self.results.append(trial)
+        if not self.enabled:
+            return
         mode = "a" if self._initialized else "w"
         with self.trials_path.open(mode, newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=TRIAL_CSV_FIELDS)
@@ -528,8 +532,9 @@ class CsvResultLogger:
             }
             rows.append(row)
 
-        with self.summary_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=SUMMARY_CSV_FIELDS)
-            writer.writeheader()
-            writer.writerows(rows)
+        if self.enabled:
+            with self.summary_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=SUMMARY_CSV_FIELDS)
+                writer.writeheader()
+                writer.writerows(rows)
         return rows

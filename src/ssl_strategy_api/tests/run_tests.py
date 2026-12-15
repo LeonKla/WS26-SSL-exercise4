@@ -110,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for <tag>_trials.csv and <tag>_summary.csv (default: runs)",
     )
     parser.add_argument(
+        "--no-csv",
+        action="store_true",
+        help="Do not write CSV files to disk (useful for quick visual/debug checks)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=None,
@@ -259,7 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     tag = args.tag or datetime.now().strftime("run_%Y%m%d_%H%M%S")
-    logger = CsvResultLogger(Path(args.output_dir), tag)
+    logger = CsvResultLogger(Path(args.output_dir), tag, enabled=not args.no_csv)
 
     total_trials = len(scenarios) * sum(len(seeds) for _, seeds in suite_plan)
     print(
@@ -310,7 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     summary_rows = logger.write_summary()
     print_summary_table(summary_rows)
-    if logger.results:
+    if logger.results and logger.enabled:
         print(f"Trials CSV : {logger.trials_path}")
         print(f"Summary CSV: {logger.summary_path}")
     return 130 if interrupted else 0
